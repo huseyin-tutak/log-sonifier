@@ -49,6 +49,7 @@ _CLI_FLAGS: tuple[str, ...] = (
     "--no-audio",
     "--sample-rate",
     "--hud",
+    "--tui",
     "--highlight",
     "--keys",
     "--summary",

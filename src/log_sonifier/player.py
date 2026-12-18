@@ -556,6 +556,15 @@ class AudioPlayer:
             self._volume = round(min(2.0, max(0.0, self._volume + delta)), 2)
             return self._volume
 
+    def cycle_scale(self) -> ScaleName:
+        """Cycle the musical quantization scale at runtime and return the new scale."""
+        order: tuple[ScaleName, ...] = ("none", "pentatonic", "minor", "chromatic")
+        with self._state_lock:
+            idx = order.index(self.scale) if self.scale in order else 0
+            nxt = order[(idx + 1) % len(order)]
+            self.scale = nxt
+            return nxt
+
     def toggle_drone(self) -> bool:
         """Toggle the ambient background drone pad on or off at runtime."""
         with self._state_lock:

@@ -460,3 +460,124 @@ def test_web_bridge_dashboard_has_upgraded_controls_and_error_rate() -> None:
         bridge._unregister(sub)
     finally:
         bridge.stop()
+
+
+# ---------------------------------------------------------------------------
+# 8. Full-Screen Rich TUI Console, Scale Cycling & Animated Demo SVG
+# ---------------------------------------------------------------------------
+
+
+def test_tui_helpers_and_layout_rendering() -> None:
+    from rich.console import Console
+
+    from log_sonifier.tui import (
+        TuiConsole,
+        TuiSnapshot,
+        build_tui_layout,
+        render_level_bar,
+        render_pan_meter,
+    )
+
+    assert render_level_bar(0.5, width=10) == "█████░░░░░"
+    assert render_pan_meter(0.0, width=5) == "L ──●── R"
+    assert render_pan_meter(-1.0, width=5) == "L ●──── R"
+    assert render_pan_meter(1.0, width=5) == "L ────● R"
+
+    snap = TuiSnapshot(
+        profile="pentatonic",
+        audio_mode="LIVE+DRONE",
+        scale="pentatonic",
+        volume=0.6,
+        muted=False,
+        drone_on=True,
+        drone_tension=0.4,
+        normal_muted=False,
+        reverb=0.2,
+        lines_read=42,
+        rate_lps=6.0,
+        stats=ThrottleStats(total_seen=42, warn_seen=3, error_seen=1),
+        played_events=18,
+        anomalies=1,
+        last_metric_ms=240.0,
+        last_pitch_hz=523.25,
+        last_pan=0.25,
+        last_kind="warn",
+        history=(1, 3, 6, 4),
+        recent_lines=(
+            ("normal", 523.25, "INFO GET /health 200 OK"),
+            ("error", 220.0, "ERROR db refused"),
+        ),
+    )
+    buf = io.StringIO()
+    Console(file=buf, width=100, height=30, force_terminal=False).print(build_tui_layout(snap))
+    rendered = buf.getvalue()
+    assert "Acoustic Mixer" in rendered
+    assert "Live Log Stream" in rendered
+    assert "pentatonic" in rendered
+    assert "ERROR db refused" in rendered
+
+    err = io.StringIO()
+    tui = TuiConsole(err, profile="ambient", audio_mode="SILENT")
+    tui.start()
+    tui.push_line("INFO hello\n", kind="normal", pitch_hz=523.25, pan=0.0)
+    tui.update(
+        profile="ambient",
+        audio_mode="SILENT",
+        scale="none",
+        volume=0.6,
+        muted=False,
+        drone_on=False,
+        drone_tension=0.0,
+        normal_muted=False,
+        reverb=0.2,
+        lines_read=1,
+        rate_lps=1.0,
+        stats=ThrottleStats(total_seen=1),
+        played_events=1,
+        force=True,
+    )
+    tui.stop()
+    assert "Acoustic Mixer" in err.getvalue()
+
+
+def test_player_cycle_scale_and_hotkey_s() -> None:
+    player = AudioPlayer(enable_audio=False, scale="none")
+    assert player.cycle_scale() == "pentatonic"
+    assert player.cycle_scale() == "minor"
+    assert player.cycle_scale() == "chromatic"
+    assert player.cycle_scale() == "none"
+
+    action = handle_hotkey(
+        "s",
+        toggle_mute=player.toggle_mute,
+        adjust_volume=player.adjust_volume,
+        toggle_normal=lambda: False,
+        play_test=lambda: None,
+        cycle_scale=player.cycle_scale,
+    )
+    assert action == "cycle_scale"
+    assert player.scale == "pentatonic"
+
+
+def test_cli_tui_preserves_piped_stdout() -> None:
+    sample = "INFO first line latency=15ms\nERROR boom\n"
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = main(
+        ["--tui", "--no-audio", "--no-auto-config", "--profile", "pentatonic"],
+        stdin=io.StringIO(sample),
+        stdout=out,
+        stderr=err,
+    )
+    assert rc == 0
+    assert out.getvalue() == sample
+    assert "Acoustic Mixer" in err.getvalue()
+
+
+def test_demo_svg_asset_is_valid() -> None:
+    svg_path = Path(__file__).resolve().parents[1] / "docs" / "assets" / "demo.svg"
+    assert svg_path.is_file()
+    content = svg_path.read_text(encoding="utf-8")
+    assert "<svg " in content
+    assert "<path d=\"M " in content
+

@@ -1,5 +1,7 @@
 """log-sonifier: Real-time procedural ambient audio monitor for terminal log streams."""
 
+__version__ = "1.1.0"
+
 from log_sonifier.anomaly import AnomalyDetector, AnomalyHit
 from log_sonifier.completions import SUPPORTED_SHELLS, generate_completions
 from log_sonifier.hotkeys import HotkeyListener, handle_hotkey
@@ -13,6 +15,7 @@ from log_sonifier.hud import (
 from log_sonifier.init_wizard import render_toml_config, run_init_wizard
 from log_sonifier.network import NetworkListener, parse_listen_spec
 from log_sonifier.notify import AlertNotifier
+from log_sonifier.osc import OSCSender, encode_osc_message, parse_osc_spec
 from log_sonifier.player import (
     AmbientDrone,
     AudioMixer,
@@ -23,6 +26,7 @@ from log_sonifier.player import (
 )
 from log_sonifier.replay import (
     StackTraceCoalescer,
+    detect_file_encoding,
     parse_timestamp_seconds,
     replay_log_file,
 )
@@ -64,10 +68,15 @@ from log_sonifier.synth import (
     synthesize_event,
     synthesize_tone,
 )
-from log_sonifier.throttle import EventThrottler, ThrottleStats
+from log_sonifier.throttle import EventThrottler, ThrottleStats, normalize_message_signature
+from log_sonifier.tui import (
+    TuiConsole,
+    TuiSnapshot,
+    build_tui_layout,
+    render_level_bar,
+    render_pan_meter,
+)
 from log_sonifier.web import WebBridgeServer, format_prometheus_metrics, parse_web_spec
-
-__version__ = "1.0.0"
 
 __all__ = [
     "ADSR",
@@ -84,6 +93,7 @@ __all__ = [
     "LiveHUD",
     "MetricPitchMapping",
     "NetworkListener",
+    "OSCSender",
     "PRIORITY_ANOMALY",
     "PRIORITY_ERROR",
     "PRIORITY_INCIDENT",
@@ -98,16 +108,21 @@ __all__ = [
     "StackTraceCoalescer",
     "StreamingWavWriter",
     "ThrottleStats",
+    "TuiConsole",
+    "TuiSnapshot",
     "VALID_PROFILES",
     "VALID_SCALES",
     "WebBridgeServer",
     "__version__",
     "apply_ambient_reverb",
     "build_status_text",
+    "build_tui_layout",
     "clear_synth_cache",
     "default_metric_mapping",
     "default_rules",
+    "detect_file_encoding",
     "discover_config_path",
+    "encode_osc_message",
     "format_prometheus_metrics",
     "generate_adsr_envelope",
     "generate_completions",
@@ -118,11 +133,15 @@ __all__ = [
     "highlight_line_bytes",
     "list_audio_devices",
     "load_rules_from_toml",
+    "normalize_message_signature",
     "pan_mono_to_stereo",
     "parse_listen_spec",
+    "parse_osc_spec",
     "parse_timestamp_seconds",
     "parse_web_spec",
     "quantize_frequency",
+    "render_level_bar",
+    "render_pan_meter",
     "render_sparkline",
     "render_toml_config",
     "replay_log_file",

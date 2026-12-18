@@ -7,6 +7,8 @@
 
 Real-time procedural ambient audio monitor for streaming terminal logs, multi-service files, network Syslog sockets, and remote SSH servers.
 
+![log-sonifier live acoustic console and procedural DSP waveforms](docs/assets/demo.svg)
+
 Pipe any long-running build, Docker container, or server log stream into `log-sonifier`—or wrap commands directly with `log-sonifier run -- ...`, tail multiple service files in stereo (`--follow`), listen on UDP/TCP (`--listen`), or stream live audio to your local browser (`--web`). Every line is forwarded verbatim to `stdout` while matched events are synthesized in real time into unobtrusive, stereo ambient audio.
 
 ### Why Procedural Synthesis Instead of Audio Files?
@@ -57,6 +59,9 @@ Package manager templates are also included under [`packaging/scoop/`](packaging
 ## Quick Start
 
 ```bash
+# Full-screen interactive TUI acoustic mixer & live log console (press m/+/-/d/p/s/n/t live!)
+log-sonifier --profile pentatonic --drone --tui run -- python -u scripts/fake_logs.py
+
 # Command-wrapper mode (real-time streaming on Windows/macOS/Linux; preserves exit code)
 log-sonifier --profile pentatonic --drone --hud --highlight --keys --summary run -- python -u scripts/fake_logs.py
 
@@ -134,7 +139,8 @@ log-sonifier --profile pentatonic --test-sounds
 | `--webhook URL` / `--notify` | `None` | Rate-limited Slack/Discord JSON webhooks and desktop alerts on incidents/anomalies/stalls |
 | `--report FILE` | `None` | Export session telemetry report (`.json` or `.md`) with `p50`/`p95`/`p99` latency, top error/warn signatures, and error density sparkline |
 | `--record PATH` | `None` | Stream 16-bit PCM WAV directly to disk (O(1) RAM) |
-| `--hud` / `--highlight` / `--keys` | `False` | Pinned sparkline HUD on `stderr`, ANSI log colorization, live hotkeys (`m`, `+`, `-`, `n`, `d`, `p`, `t`) |
+| `--tui` | `False` | Full-screen interactive Rich acoustic mixer & live log console on `stderr` (preserves piped `stdout`) |
+| `--hud` / `--highlight` / `--keys` | `False` | Pinned sparkline HUD on `stderr`, ANSI log colorization, live hotkeys (`m`, `+`, `-`, `n`, `d`, `p`, `s`, `t`) |
 | `--completions SHELL` | `None` | Print tab-completion script for `bash`, `zsh`, `fish`, or `powershell` |
 | `--test-sounds` / `--list-devices` | `False` | Audition active profile cues / list output audio devices |
 
@@ -156,6 +162,7 @@ log-sonifier --completions powershell | Out-String | Invoke-Expression
 - Docker Compose multi-service stack: [`examples/docker-compose.yml`](examples/docker-compose.yml)
 - VS Code tasks template: [`examples/vscode-tasks.json`](examples/vscode-tasks.json)
 - Deterministic WAV / MP4 showcase generator: [`scripts/make_demo.py`](scripts/make_demo.py)
+- Reproducible animated showcase SVG generator: [`scripts/render_demo_svg.py`](scripts/render_demo_svg.py)
 
 ## Benchmark & Quality Checks
 

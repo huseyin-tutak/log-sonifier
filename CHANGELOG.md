@@ -2,6 +2,14 @@
 
 All notable changes to `log-sonifier` are documented in this file.
 
+## [1.1.0] - 2026-12-18
+
+### Added
+- **Full-screen interactive TUI acoustic console (`--tui`):** Built on `rich.layout` + `rich.live` (zero extra dependencies) with live mixer controls, stereo pan meter, drone tension gauge, rate sparkline, scrolling color-coded log feed, and live keyboard controls (`m`, `+`, `-`, `d`, `p`, `s`, `n`, `t`) while preserving piped `stdout`.
+- **Live musical scale cycling (`s` hotkey / `AudioPlayer.cycle_scale()`):** Cycle `none` -> `pentatonic` -> `minor` -> `chromatic` without restarting the stream.
+- **Animated DSP showcase graphic (`docs/assets/demo.svg`):** Reproducibly generated from real `numpy` ADSR waveforms via `scripts/render_demo_svg.py`.
+- **Release artifact verification:** Added `twine check dist/*` to `.github/workflows/release.yml` for PyPI readiness.
+
 ## [1.0.0] - 2026-12-18
 
 ### Added

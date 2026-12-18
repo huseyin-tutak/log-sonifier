@@ -42,6 +42,7 @@ from log_sonifier.rules import (
 )
 from log_sonifier.synth import DEFAULT_SAMPLE_RATE, VALID_SCALES, ScaleName
 from log_sonifier.throttle import EventThrottler, normalize_message_signature
+from log_sonifier.tui import TuiConsole
 from log_sonifier.web import WebBridgeServer
 
 
@@ -297,6 +298,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show a live Rich status bar (sparkline, events/min, error rate) on stderr.",
     )
     parser.add_argument(
+        "--tui",
+        action="store_true",
+        help="Launch a full-screen interactive Rich acoustic mixer & log console on stderr.",
+    )
+    parser.add_argument(
         "--highlight",
         action="store_true",
         help="Colorize WARN/ERROR/SUCCESS lines with ANSI codes on interactive TTY stdout.",
@@ -306,7 +312,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Enable live keyboard shortcuts "
-            "(m=mute, +/-=vol, n=normal, d=drone, p=profile, t=test)."
+            "(m=mute, +/-=vol, n=normal, d=drone, p=profile, s=scale, t=test)."
         ),
     )
     parser.add_argument(
@@ -600,6 +606,7 @@ class _StreamProcessor:
         throttler: EventThrottler,
         player: AudioPlayer,
         hud: LiveHUD | None = None,
+        tui: TuiConsole | None = None,
         anomaly_detector: AnomalyDetector | None = None,
         report: SessionReport | None = None,
         notifier: AlertNotifier | None = None,
@@ -618,6 +625,7 @@ class _StreamProcessor:
         self._throttler = throttler
         self._player = player
         self._hud = hud
+        self._tui = tui
         self._anomaly = anomaly_detector
         self._report = report
         self._notifier = notifier
@@ -625,7 +633,8 @@ class _StreamProcessor:
         self._osc = osc_sender
         self._coalescer = StackTraceCoalescer(enabled=coalesce_traces)
         stdout_tty = bool(getattr(out_stream, "isatty", lambda: False)())
-        self._highlight = highlight and stdout_tty
+        self._suppress_stdout = tui is not None and stdout_tty
+        self._highlight = highlight and stdout_tty and not self._suppress_stdout
         self._hot_reload = hot_reload
         self._explain = explain
         self._last_reload_check = time.monotonic()
@@ -676,6 +685,8 @@ class _StreamProcessor:
         pan_override: float | None = None,
     ) -> None:
         if event is None:
+            if self._tui is not None:
+                self._tui.push_line(text_line, kind=None, pitch_hz=None)
             self._emit_explain(f"status=SKIPPED reason={match_reason}")
             return
 
@@ -742,6 +753,13 @@ class _StreamProcessor:
 
         if permitted is not None:
             self._player.submit(permitted)
+            if self._tui is not None:
+                self._tui.push_line(
+                    text_line,
+                    kind=permitted.kind,
+                    pitch_hz=permitted.pitch_hz,
+                    pan=permitted.pan,
+                )
             if self._web is not None:
                 self._web.publish(
                     permitted, line_preview=text_line.strip(), error_rate=error_ratio
@@ -761,6 +779,8 @@ class _StreamProcessor:
                 f"pan={permitted.pan:+.2f}"
             )
         else:
+            if self._tui is not None:
+                self._tui.push_line(text_line, kind=event.kind, pitch_hz=None)
             self._emit_explain(
                 f"status=THROTTLED {match_reason} kind={event.kind} "
                 f"pitch={event.pitch_hz:.1f}Hz"
@@ -789,15 +809,16 @@ class _StreamProcessor:
             if self._hud is not None:
                 self._hud.clear_line()
 
-            out_line = source_prefix + raw_line if source_prefix else raw_line
-            to_write = highlight_line_bytes(out_line, kind) if self._highlight else out_line
-            if self._out_buf is not None:
-                self._out_buf.write(to_write)
-                self._out_buf.flush()
-            else:
-                decoded_out = to_write.decode("utf-8", errors="replace")
-                cast(TextIO, self._out_stream).write(decoded_out)
-                self._out_stream.flush()
+            if not self._suppress_stdout:
+                out_line = source_prefix + raw_line if source_prefix else raw_line
+                to_write = highlight_line_bytes(out_line, kind) if self._highlight else out_line
+                if self._out_buf is not None:
+                    self._out_buf.write(to_write)
+                    self._out_buf.flush()
+                else:
+                    decoded_out = to_write.decode("utf-8", errors="replace")
+                    cast(TextIO, self._out_stream).write(decoded_out)
+                    self._out_stream.flush()
 
             self._dispatch_event(event, text_line, reason, pan_override=pan_override)
             self._update_hud(force=False)
@@ -818,33 +839,61 @@ class _StreamProcessor:
             if self._hud is not None:
                 self._hud.clear_line()
 
-            text_out = cast(TextIO, self._out_stream)
-            if self._highlight and kind is not None:
-                highlighted = highlight_line_bytes(line.encode("utf-8"), kind).decode("utf-8")
-                text_out.write(highlighted)
-            else:
-                text_out.write(line)
-            text_out.flush()
+            if not self._suppress_stdout:
+                text_out = cast(TextIO, self._out_stream)
+                if self._highlight and kind is not None:
+                    highlighted = highlight_line_bytes(line.encode("utf-8"), kind).decode("utf-8")
+                    text_out.write(highlighted)
+                else:
+                    text_out.write(line)
+                text_out.flush()
 
             self._dispatch_event(event, line, reason, pan_override=pan_override)
             self._update_hud(force=False)
 
     def _update_hud(self, *, force: bool) -> None:
-        if self._hud is None:
-            return
-        self._hud.update(
-            lines_read=self.lines_read,
-            rate_lps=self._throttler.current_rate_lps,
-            stats=self._throttler.stats,
-            played_events=self._player.synthesized_events,
-            last_metric_ms=self.last_metric_ms,
-            history=self._throttler.rate_history(10),
-            muted=self._player.muted,
-            volume=self._player.volume,
-            profile=self._matcher.profile_name,
-            audio_mode=_audio_mode_label(self._player, self._web, self._osc),
-            force=force,
-        )
+        mode_label = _audio_mode_label(self._player, self._web, self._osc)
+        if self._hud is not None:
+            self._hud.update(
+                lines_read=self.lines_read,
+                rate_lps=self._throttler.current_rate_lps,
+                stats=self._throttler.stats,
+                played_events=self._player.synthesized_events,
+                last_metric_ms=self.last_metric_ms,
+                history=self._throttler.rate_history(10),
+                muted=self._player.muted,
+                volume=self._player.volume,
+                profile=self._matcher.profile_name,
+                audio_mode=mode_label,
+                force=force,
+            )
+        if self._tui is not None:
+            self._tui.update(
+                profile=self._matcher.profile_name,
+                audio_mode=mode_label,
+                scale=self._player.scale,
+                volume=self._player.volume,
+                muted=self._player.muted,
+                drone_on=self._player.drone is not None,
+                drone_tension=self._player.drone.tension if self._player.drone is not None else 0.0,
+                normal_muted=self._matcher.mute_normal,
+                reverb=self._player.reverb,
+                lines_read=self.lines_read,
+                rate_lps=self._throttler.current_rate_lps,
+                stats=self._throttler.stats,
+                played_events=self._player.synthesized_events,
+                anomalies=(
+                    self._anomaly.anomalies_detected if self._anomaly is not None else 0
+                ),
+                last_metric_ms=self.last_metric_ms,
+                history=self._throttler.rate_history(14),
+                force=force,
+            )
+
+    def refresh_ui(self) -> None:
+        """Force an immediate HUD/TUI repaint (used after live hotkey changes)."""
+        with self._lock:
+            self._update_hud(force=True)
 
     def finish(self) -> None:
         with self._lock:
@@ -1321,6 +1370,7 @@ def main(
     recorded_path: Path | None = None
     written_report: Path | None = None
     hud: LiveHUD | None = None
+    tui: TuiConsole | None = None
     hotkeys: HotkeyListener | None = None
 
     player.start()
@@ -1336,7 +1386,19 @@ def main(
         )
         err_stream.flush()
 
-    if args.hud and not args.test_sounds:
+    if args.tui and not args.test_sounds:
+        tui = TuiConsole(
+            err_stream,
+            profile=profile_label,
+            audio_mode=_audio_mode_label(player, web_bridge, osc_sender),
+            scale=player.scale,
+            volume=player.volume,
+            drone_on=player.drone is not None,
+            normal_muted=matcher.mute_normal,
+            reverb=player.reverb,
+        )
+        tui.start()
+    elif args.hud and not args.test_sounds:
         stdout_tty = bool(getattr(out_stream, "isatty", lambda: False)())
         hud = LiveHUD(
             err_stream,
@@ -1346,30 +1408,6 @@ def main(
         )
         hud.start()
 
-    if args.keys and not args.test_sounds:
-        def _toggle_normal() -> bool:
-            matcher.mute_normal = not matcher.mute_normal
-            return matcher.mute_normal
-
-        def _play_test() -> None:
-            ev = matcher.match("WARN hotkey sound check")
-            if ev is not None:
-                player.submit(ev)
-
-        hotkeys = HotkeyListener(
-            lambda ch: handle_hotkey(
-                ch,
-                toggle_mute=player.toggle_mute,
-                adjust_volume=player.adjust_volume,
-                toggle_normal=_toggle_normal,
-                play_test=_play_test,
-                toggle_drone=player.toggle_drone,
-                cycle_profile=matcher.cycle_profile,
-                err_stream=err_stream,
-            )
-        )
-        hotkeys.start()
-
     coalesce_traces = not args.no_coalesce_traces
     processor = _StreamProcessor(
         out_stream=out_stream,
@@ -1377,6 +1415,7 @@ def main(
         throttler=throttler,
         player=player,
         hud=hud,
+        tui=tui,
         anomaly_detector=anomaly_detector,
         report=report,
         notifier=notifier,
@@ -1389,6 +1428,34 @@ def main(
         err_stream=err_stream,
     )
     active_proc_ref.append(processor)
+
+    if (args.keys or args.tui) and not args.test_sounds:
+        def _toggle_normal() -> bool:
+            matcher.mute_normal = not matcher.mute_normal
+            return matcher.mute_normal
+
+        def _play_test() -> None:
+            ev = matcher.match("WARN hotkey sound check")
+            if ev is not None:
+                player.submit(ev)
+
+        def _on_key(ch: str) -> None:
+            action = handle_hotkey(
+                ch,
+                toggle_mute=player.toggle_mute,
+                adjust_volume=player.adjust_volume,
+                toggle_normal=_toggle_normal,
+                play_test=_play_test,
+                toggle_drone=player.toggle_drone,
+                cycle_profile=matcher.cycle_profile,
+                cycle_scale=player.cycle_scale,
+                err_stream=err_stream,
+            )
+            if action is not None:
+                processor.refresh_ui()
+
+        hotkeys = HotkeyListener(_on_key)
+        hotkeys.start()
 
     try:
         if args.test_sounds:
@@ -1464,6 +1531,8 @@ def main(
     finally:
         if hotkeys is not None:
             hotkeys.stop()
+        if tui is not None:
+            tui.stop()
         if hud is not None:
             hud.stop()
         if web_bridge is not None:
