@@ -22,7 +22,9 @@ from log_sonifier.hud import LiveHUD, highlight_line_bytes
 from log_sonifier.init_wizard import run_init_wizard
 from log_sonifier.network import NetworkListener
 from log_sonifier.notify import AlertNotifier
+from log_sonifier.novelty import NoveltyDetector
 from log_sonifier.osc import OSCSender
+from log_sonifier.otlp import OTLPReceiver
 from log_sonifier.player import AudioPlayer, list_audio_devices
 from log_sonifier.replay import (
     StackTraceCoalescer,
@@ -192,6 +194,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable statistical Z-score latency anomaly detection.",
     )
     parser.add_argument(
+        "--novelty",
+        action="store_true",
+        help="Learn log templates automatically and chime on never-before-seen patterns.",
+    )
+    parser.add_argument(
+        "--novelty-warmup",
+        type=int,
+        default=20,
+        metavar="N",
+        help="Initial baseline lines learned silently before --novelty chimes (default: 20).",
+    )
+    parser.add_argument(
         "--idle-alert",
         type=float,
         default=None,
@@ -247,6 +261,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="PROTO:[HOST:]PORT",
         help="Listen for incoming network logs (e.g. udp:5514 or tcp:0.0.0.0:5514).",
+    )
+    parser.add_argument(
+        "--otlp",
+        default=None,
+        metavar="[HOST:]PORT",
+        help="Start an OpenTelemetry OTLP/HTTP JSON /v1/logs receiver (e.g. 127.0.0.1:4318).",
     )
     parser.add_argument(
         "--web",
@@ -471,6 +491,7 @@ def _split_run_command(argv: Sequence[str]) -> tuple[list[str], list[str] | None
         "--reverb",
         "--device",
         "--anomaly-z",
+        "--novelty-warmup",
         "--idle-alert",
         "--heartbeat",
         "-f",
@@ -478,6 +499,7 @@ def _split_run_command(argv: Sequence[str]) -> tuple[list[str], list[str] | None
         "--replay",
         "--speed",
         "--listen",
+        "--otlp",
         "--web",
         "--osc",
         "--webhook",
@@ -523,6 +545,7 @@ def _render_summary(
     player: AudioPlayer,
     recorded_path: Path | None,
     anomalies: int = 0,
+    novelties: int = 0,
     report_path: Path | None = None,
 ) -> None:
     stats = throttler.stats
@@ -537,6 +560,8 @@ def _render_summary(
         summary += f" recoveries={stats.recovery_emitted}"
     if anomalies > 0:
         summary += f" anomalies={anomalies}"
+    if novelties > 0:
+        summary += f" novelties={novelties}"
     if recorded_path is not None:
         summary += f" wav={recorded_path}"
     if report_path is not None:
@@ -649,6 +674,7 @@ class _StreamProcessor:
         hud: LiveHUD | None = None,
         tui: TuiConsole | None = None,
         anomaly_detector: AnomalyDetector | None = None,
+        novelty_detector: NoveltyDetector | None = None,
         report: SessionReport | None = None,
         notifier: AlertNotifier | None = None,
         web_bridge: WebBridgeServer | None = None,
@@ -668,6 +694,7 @@ class _StreamProcessor:
         self._hud = hud
         self._tui = tui
         self._anomaly = anomaly_detector
+        self._novelty = novelty_detector
         self._report = report
         self._notifier = notifier
         self._web = web_bridge
@@ -697,6 +724,12 @@ class _StreamProcessor:
                 "log_sonifier_anomalies_total": float(
                     self._anomaly.anomalies_detected if self._anomaly is not None else 0
                 ),
+                "log_sonifier_novelties_total": float(
+                    self._novelty.novelties_detected if self._novelty is not None else 0
+                ),
+                "log_sonifier_unique_templates": float(
+                    self._novelty.unique_templates if self._novelty is not None else 0
+                ),
             }
             if self.last_metric_ms is not None:
                 data["log_sonifier_last_latency_ms"] = float(self.last_metric_ms)
@@ -724,6 +757,7 @@ class _StreamProcessor:
         text_line: str,
         match_reason: str,
         pan_override: float | None = None,
+        service_override: str | None = None,
     ) -> None:
         if event is None:
             if self._tui is not None:
@@ -731,7 +765,9 @@ class _StreamProcessor:
             self._emit_explain(f"status=SKIPPED reason={match_reason}")
             return
 
-        if pan_override is not None and event.pan == 0.0:
+        eff_pan = pan_override if (pan_override is not None and event.pan == 0.0) else event.pan
+        eff_svc = event.service if event.service is not None else service_override
+        if eff_pan != event.pan or eff_svc != event.service:
             event = SoundEvent(
                 kind=event.kind,
                 pitch_hz=event.pitch_hz,
@@ -741,13 +777,35 @@ class _StreamProcessor:
                 priority=event.priority,
                 chord_pitches_hz=event.chord_pitches_hz,
                 metric_value=event.metric_value,
-                pan=pan_override,
+                pan=eff_pan,
                 arpeggio_step_ms=event.arpeggio_step_ms,
+                service=eff_svc,
             )
 
         error_ratio = (
             self._throttler.stats.error_seen / self.lines_read if self.lines_read > 0 else 0.0
         )
+
+        if self._novelty is not None:
+            nov_hit = self._novelty.observe_line(text_line)
+            if nov_hit is not None:
+                nov_ev = NoveltyDetector.build_event(
+                    nov_hit, pan=event.pan, service=event.service
+                )
+                self._player.submit(nov_ev)
+                if self._web is not None:
+                    self._web.publish(
+                        nov_ev, line_preview=text_line.strip(), error_rate=error_ratio
+                    )
+                if self._osc is not None:
+                    self._osc.send_event(nov_ev)
+                if self._tui is not None:
+                    self._tui.push_line(
+                        f"[NOVEL #{nov_hit.unique_templates}] {text_line.strip()}",
+                        kind="novelty",
+                        pitch_hz=nov_ev.pitch_hz,
+                        pan=nov_ev.pan,
+                    )
 
         if self._report is not None and event.kind in ("error", "incident", "warn"):
             self._report.record_signature(event.kind, text_line)
@@ -833,6 +891,7 @@ class _StreamProcessor:
         *,
         source_prefix: bytes | None = None,
         pan_override: float | None = None,
+        service_override: str | None = None,
     ) -> None:
         with self._lock:
             self.lines_read += 1
@@ -861,7 +920,13 @@ class _StreamProcessor:
                     cast(TextIO, self._out_stream).write(decoded_out)
                     self._out_stream.flush()
 
-            self._dispatch_event(event, text_line, reason, pan_override=pan_override)
+            self._dispatch_event(
+                event,
+                text_line,
+                reason,
+                pan_override=pan_override,
+                service_override=service_override,
+            )
             self._update_hud(force=False)
 
     def process_text(self, line: str, *, pan_override: float | None = None) -> None:
@@ -1041,6 +1106,7 @@ def _tail_single_file(
                     raw_bytes,
                     source_prefix=source_prefix,
                     pan_override=pan_override,
+                    service_override=path.stem,
                 )
                 try:
                     last_size = max(last_size, path.stat().st_size)
@@ -1359,6 +1425,9 @@ def main(
         anomaly_detector = (
             None if args.no_anomaly else AnomalyDetector(z_threshold=args.anomaly_z)
         )
+        novelty_detector = (
+            NoveltyDetector(warmup_lines=args.novelty_warmup) if args.novelty else None
+        )
         notifier = (
             AlertNotifier(webhook_url=args.webhook, desktop=args.notify)
             if (args.webhook or args.notify)
@@ -1464,6 +1533,7 @@ def main(
         hud=hud,
         tui=tui,
         anomaly_detector=anomaly_detector,
+        novelty_detector=novelty_detector,
         report=report,
         notifier=notifier,
         web_bridge=web_bridge,
@@ -1539,6 +1609,19 @@ def main(
                     web_bridge.publish(chime, line_preview=f"exit={exit_code}")
                 if osc_sender is not None:
                     osc_sender.send_event(chime)
+        elif args.otlp is not None:
+            otlp_rx = OTLPReceiver(args.otlp, processor.process_bytes)
+            err_stream.write(
+                f"[log-sonifier] OpenTelemetry OTLP/HTTP receiver listening at "
+                f"http://{otlp_rx.host}:{otlp_rx.requested_port}/v1/logs\n"
+            )
+            err_stream.flush()
+            try:
+                otlp_rx.serve_forever()
+            finally:
+                otlp_rx.stop()
+                processor.finish()
+                lines_read = processor.lines_read
         elif args.listen is not None:
             listener = NetworkListener(args.listen, processor.process_bytes)
             err_stream.write(
@@ -1615,6 +1698,7 @@ def main(
             player,
             recorded_path,
             anomalies=anomaly_detector.anomalies_detected if anomaly_detector is not None else 0,
+            novelties=novelty_detector.novelties_detected if novelty_detector is not None else 0,
             report_path=written_report,
         )
 

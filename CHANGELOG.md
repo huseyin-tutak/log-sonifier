@@ -2,6 +2,13 @@
 
 All notable changes to `log-sonifier` are documented in this file.
 
+## [2.0.0] - 2026-12-18
+
+### Added
+- **OpenTelemetry OTLP/HTTP Log Receiver (`--otlp [HOST:]PORT`):** Zero-dependency `POST /v1/logs` JSON receiver (with `gzip` decompression) extracting `service.name`, `severityText`/`severityNumber`, `latency_ms`/`http.server.duration`, and HTTP status codes directly from OTel Collectors and SDKs.
+- **Zero-Config Automatic Pattern Discovery (`--novelty`, `--novelty-warmup N`):** Drain-inspired streaming log template learner (`NoveltyDetector`) that silently learns baseline traffic and emits a bright two-note sparkle cue whenever a never-before-seen log template appears; exports `log_sonifier_novelties_total` and `log_sonifier_unique_templates` on Prometheus `/metrics`.
+- **Web Bridge v3 — 2D Stereo Service Radar & Per-Service Mixer (`--web`):** Tracks discovered microservices (`api`, `billing`, `pg-primary`, followed filenames) on a live pulsing 2D pan/pitch radar and adds per-service **Mute (`M`)** and **Solo (`S`)** controls right in the browser.
+
 ## [1.2.0] - 2026-12-18
 
 ### Added

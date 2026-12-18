@@ -22,17 +22,17 @@ Pipe any long-running build, Docker container, or server log stream into `log-so
 
 ```mermaid
 flowchart LR
-    IN["stdin / run / --follow / --replay / --listen"] --> PASS["Pass-Through stdout<br/>(+ optional --highlight)"]
+    IN["stdin / run / docker / k8s / --follow / --replay / --listen / --otlp"] --> PASS["Pass-Through stdout<br/>(+ optional --highlight)"]
     IN --> COAL["StackTraceCoalescer"]
     COAL --> MATCH["RuleMatcher<br/>(Regex + JSON/logfmt + Metric Pitch)"]
-    MATCH --> ANOM["AnomalyDetector<br/>(Z-Score Spikes)"]
-    MATCH --> THROT["EventThrottler<br/>(Token Bucket + Error Escalation)"]
-    ANOM --> PLAY["AudioPlayer Worker<br/>(Non-blocking Queue + LRU Synth)"]
+    MATCH --> ANOM["Anomaly & Novelty<br/>(Z-Score Spikes + Auto-Templates)"]
+    MATCH --> THROT["EventThrottler<br/>(Token Bucket + Escalation + Recovery)"]
+    ANOM --> PLAY["AudioPlayer Worker<br/>(Non-blocking + Kalimba/FM/Marimba DSP)"]
     THROT --> PLAY
-    PLAY --> MIX["Stereo Mixer<br/>(Panning + Drone + Ducking)"]
+    PLAY --> MIX["Stereo Mixer<br/>(Panning + Drone + Ducking + VU)"]
     MIX --> SPK["sounddevice Speakers"]
     MIX --> WAV["Streaming 16-bit WAV"]
-    THROT --> WEB["Web Bridge<br/>(SSE Web Audio + FFT + /metrics)"]
+    THROT --> WEB["Web Bridge v3<br/>(Stereo Radar + Service Mute/Solo + /metrics)"]
     THROT --> OSC["OSC 1.0 UDP<br/>(Sonic Pi / SuperCollider / DAWs)"]
     THROT --> HOOK["Webhooks / Desktop / Report"]
 ```
@@ -75,6 +75,9 @@ log-sonifier init
 
 # Multi-file stereo orchestra (left -> center -> right panning per file)
 log-sonifier --follow api.log --follow worker.log --follow db.log --prefix-source --hud
+
+# OpenTelemetry OTLP/HTTP JSON log receiver (POST /v1/logs, gzip supported) + Web Stereo Radar
+log-sonifier --otlp 127.0.0.1:4318 --web 127.0.0.1:8765 --novelty --timbre kalimba --tui
 
 # Listen on UDP/TCP Syslog socket
 log-sonifier --listen udp:5514 --profile http --hud
@@ -129,7 +132,8 @@ log-sonifier --profile pentatonic --test-sounds
 | `--replay FILE` / `--speed N` | `None` / `1.0` | Replay historical logs (ISO-8601, Nginx/Apache CLF, Syslog, Unix epoch, UTF-16) at `Nx` speed |
 | `--no-coalesce-traces` | `False` | Disable collapsing multi-line stack traces into a single acoustic error event |
 | `--listen SPEC` | `None` | Listen for network logs (`udp:PORT`, `tcp:HOST:PORT`) |
-| `--web [HOST:]PORT` | `None` | Start HTTP + SSE browser audio bridge (volume slider, FFT/Scope toggle, synced drone, Prometheus `/metrics`) |
+| `--otlp [HOST:]PORT` | `None` | OpenTelemetry OTLP/HTTP JSON `/v1/logs` receiver (supports `gzip` payloads & `service.name`) |
+| `--web [HOST:]PORT` | `None` | Start HTTP + SSE browser audio bridge (2D Stereo Service Radar, per-service Mute/Solo mixer, FFT/Scope, drone, Prometheus `/metrics`) |
 | `--osc [HOST:]PORT` | `None` | Broadcast zero-dependency UDP OSC 1.0 messages (`/log_sonifier/event`, `/error_rate`, `/latency`) |
 | `--profile NAME` | `ambient` | Built-in profile (`ambient`, `minimal`, `pentatonic`, `build`, `http`, `retro`, `k8s`, `database`) |
 | `--rules PATH` | auto | Custom TOML rules (`./log-sonifier.toml` auto-discovered unless `--no-auto-config`; add `--hot-reload`) |
@@ -142,6 +146,7 @@ log-sonifier --profile pentatonic --test-sounds
 | `--drone` | `False` | Subtle health-reactive ambient background drone pad |
 | `--no-ducking` | `False` | Disable sidechain ducking during `ERROR`/`incident` alerts |
 | `--anomaly-z FLOAT` | `3.0` | Z-score threshold for statistical latency spike chimes (`--no-anomaly` to disable) |
+| `--novelty` / `--novelty-warmup N` | `False` / `20` | Learn recurring log templates automatically and chime on never-before-seen patterns after warm-up |
 | `--idle-alert SEC` | `None` | Play a chime if log flow stalls for `SEC` seconds |
 | `--heartbeat SEC` | `None` | Play a soft pulse every `SEC` seconds while logs flow healthily (`<5%` error rate) |
 | `--webhook URL` / `--notify` | `None` | Rate-limited Slack/Discord JSON webhooks and desktop alerts on incidents/anomalies/stalls |

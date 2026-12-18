@@ -63,8 +63,22 @@ _DASHBOARD_HTML = """<!doctype html>
     width: 100%; height: 190px; background: #060a10; border: 1px solid #1f2937;
     border-radius: 8px; display: block;
   }
+  .vis-grid {
+    display: grid; grid-template-columns: 2fr 1fr; gap: 10px;
+  }
+  @media (max-width: 720px) { .vis-grid { grid-template-columns: 1fr; } }
+  #mixer {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px;
+  }
+  .ch {
+    background: #111827; border: 1px solid #1f2937; border-radius: 6px;
+    padding: 6px 8px; display: flex; align-items: center; gap: 6px; font-size: 11px;
+  }
+  .ch button { padding: 2px 6px; font-size: 10px; }
+  .ch button.m-on { background: #dc2626; }
+  .ch button.s-on { background: #ca8a04; color: #020617; }
   #feed {
-    margin-top: 14px; height: 220px; overflow-y: auto; background: #060a10;
+    margin-top: 12px; height: 210px; overflow-y: auto; background: #060a10;
     border: 1px solid #1f2937; border-radius: 8px; padding: 10px; font-size: 12px;
   }
   .row { padding: 2px 0; border-bottom: 1px solid #0f172a; }
@@ -98,13 +112,20 @@ _DASHBOARD_HTML = """<!doctype html>
     </div>
     <div class="card"><div class="label">Last Pitch</div><div class="val" id="sPitch">—</div></div>
   </div>
-  <canvas id="scope" width="900" height="190"></canvas>
+  <div class="vis-grid">
+    <canvas id="scope" width="600" height="190"></canvas>
+    <canvas id="radar" width="300" height="190"></canvas>
+  </div>
+  <div id="mixer"></div>
   <div id="feed"></div>
 </div>
 <script>
 let ctx = null, analyser = null, masterGain = null, enabled = false;
 let droneOn = false, droneNodes = null, viewMode = "scope";
 const counts = { events: 0, warns: 0, errors: 0, anom: 0 };
+const services = new Map();
+const mutedSvcs = new Set();
+const soloSvcs = new Set();
 const btn = document.getElementById("audioBtn");
 const droneBtn = document.getElementById("droneBtn");
 const viewBtn = document.getElementById("viewBtn");
@@ -112,9 +133,87 @@ const testBtn = document.getElementById("testBtn");
 const volSlider = document.getElementById("volSlider");
 const volVal = document.getElementById("volVal");
 const connBadge = document.getElementById("connBadge");
+const mixerEl = document.getElementById("mixer");
 const feed = document.getElementById("feed");
 const canvas = document.getElementById("scope");
 const g = canvas.getContext("2d");
+const radar = document.getElementById("radar");
+const rg = radar.getContext("2d");
+
+function shouldPlayService(svc) {
+  const name = svc || "default";
+  if (soloSvcs.size > 0) return soloSvcs.has(name);
+  return !mutedSvcs.has(name);
+}
+
+function renderMixer() {
+  mixerEl.innerHTML = "";
+  services.forEach((info, name) => {
+    const ch = document.createElement("div");
+    ch.className = "ch";
+    const lbl = document.createElement("span");
+    lbl.textContent = `${name} (${info.count})`;
+    const mBtn = document.createElement("button");
+    mBtn.textContent = "M";
+    mBtn.className = mutedSvcs.has(name) ? "m-on" : "secondary";
+    mBtn.onclick = () => {
+      if (mutedSvcs.has(name)) mutedSvcs.delete(name); else mutedSvcs.add(name);
+      renderMixer();
+    };
+    const sBtn = document.createElement("button");
+    sBtn.textContent = "S";
+    sBtn.className = soloSvcs.has(name) ? "s-on" : "secondary";
+    sBtn.onclick = () => {
+      if (soloSvcs.has(name)) soloSvcs.delete(name); else soloSvcs.add(name);
+      renderMixer();
+    };
+    ch.append(lbl, mBtn, sBtn);
+    mixerEl.append(ch);
+  });
+}
+
+function recordServiceHit(ev) {
+  const name = ev.service || "default";
+  const prev = services.get(name) || { count: 0, pan: 0, pitch: 440, kind: "normal", hitAt: 0 };
+  prev.count++;
+  prev.pan = ev.pan || 0;
+  prev.pitch = ev.pitch_hz || 440;
+  prev.kind = ev.kind || "normal";
+  prev.hitAt = performance.now();
+  const isNew = !services.has(name);
+  services.set(name, prev);
+  if (isNew || prev.count % 5 === 0) renderMixer();
+}
+
+function drawRadar() {
+  rg.fillStyle = "#060a10"; rg.fillRect(0, 0, radar.width, radar.height);
+  rg.strokeStyle = "#1e293b"; rg.lineWidth = 1;
+  rg.beginPath();
+  rg.moveTo(radar.width / 2, 10); rg.lineTo(radar.width / 2, radar.height - 10);
+  rg.moveTo(10, radar.height / 2); rg.lineTo(radar.width - 10, radar.height / 2);
+  rg.stroke();
+  rg.fillStyle = "#64748b"; rg.font = "10px monospace";
+  rg.fillText("L", 8, 16); rg.fillText("STEREO RADAR", radar.width / 2 - 38, 16);
+  rg.fillText("R", radar.width - 16, 16);
+  const now = performance.now();
+  services.forEach((info, name) => {
+    const x = ((info.pan + 1) * 0.5) * (radar.width - 40) + 20;
+    const normP = Math.min(1, Math.max(0, (Math.log2(info.pitch / 110)) / 3.5));
+    const y = (1 - normP) * (radar.height - 44) + 24;
+    const age = Math.min(1, (now - info.hitAt) / 900);
+    const col = info.kind === "error" || info.kind === "incident" ? "#f87171"
+      : (info.kind === "warn" ? "#facc15"
+      : (info.kind === "anomaly" || info.kind === "novelty" ? "#c084fc" : "#38bdf8"));
+    if (age < 1) {
+      rg.strokeStyle = col; rg.globalAlpha = 1 - age;
+      rg.beginPath(); rg.arc(x, y, 6 + age * 18, 0, Math.PI * 2); rg.stroke();
+      rg.globalAlpha = 1;
+    }
+    rg.fillStyle = shouldPlayService(name) ? col : "#475569";
+    rg.beginPath(); rg.arc(x, y, 4.5, 0, Math.PI * 2); rg.fill();
+    rg.fillStyle = "#cbd5e1"; rg.fillText(name.slice(0, 12), x + 7, y + 3);
+  });
+}
 
 function ensureAudio() {
   if (!ctx) {
@@ -125,7 +224,6 @@ function ensureAudio() {
     analyser.fftSize = 1024;
     masterGain.connect(analyser);
     analyser.connect(ctx.destination);
-    drawVisual();
   }
   if (ctx.state === "suspended") ctx.resume();
 }
@@ -207,6 +305,7 @@ testBtn.onclick = () => {
 
 function playEvent(ev) {
   if (!enabled || !ctx) return;
+  if (!shouldPlayService(ev.service)) return;
   const freqs = ev.frequencies_hz || [ev.pitch_hz];
   const step = (ev.arpeggio_step_ms || 0) / 1000;
   const dur = Math.max(0.025, (ev.duration_ms || 40) / 1000);
@@ -233,6 +332,7 @@ function playEvent(ev) {
 
 function drawVisual() {
   requestAnimationFrame(drawVisual);
+  drawRadar();
   g.fillStyle = "#060a10"; g.fillRect(0, 0, canvas.width, canvas.height);
   if (!analyser) return;
   if (viewMode === "spectrum") {
@@ -281,14 +381,17 @@ es.onmessage = (msg) => {
   document.getElementById("sAnom").textContent = counts.anom;
   document.getElementById("sPitch").textContent = ev.pitch_hz.toFixed(0) + " Hz";
   if (typeof ev.error_rate === "number") updateDroneTension(ev.error_rate);
+  recordServiceHit(ev);
   playEvent(ev);
   const row = document.createElement("div");
   row.className = "row";
   const pan = (ev.pan || 0).toFixed(2);
-  row.textContent = `[${ev.kind}] ${ev.pitch_hz.toFixed(1)}Hz pan=${pan} ${ev.line || ""}`;
+  const svc = ev.service ? ` (${ev.service})` : "";
+  row.textContent = `[${ev.kind}]${svc} ${ev.pitch_hz.toFixed(1)}Hz pan=${pan} ${ev.line || ""}`;
   feed.prepend(row);
   while (feed.children.length > 80) feed.removeChild(feed.lastChild);
 };
+drawVisual();
 </script>
 </body>
 </html>
@@ -323,6 +426,8 @@ def format_prometheus_metrics(metrics: dict[str, float]) -> str:
         "log_sonifier_errors_total": ("Total error log lines matched", "counter"),
         "log_sonifier_incidents_total": ("Total escalated error-storm incidents", "counter"),
         "log_sonifier_anomalies_total": ("Total statistical latency anomalies", "counter"),
+        "log_sonifier_novelties_total": ("Total newly discovered log templates", "counter"),
+        "log_sonifier_unique_templates": ("Number of unique learned log templates", "gauge"),
         "log_sonifier_last_latency_ms": ("Most recently captured latency metric in ms", "gauge"),
     }
     lines: list[str] = []
@@ -374,6 +479,7 @@ class WebBridgeServer:
                 "pan": event.pan,
                 "arpeggio_step_ms": event.arpeggio_step_ms,
                 "metric_value": event.metric_value,
+                "service": event.service or "default",
                 "error_rate": round(float(error_rate), 4),
                 "line": line_preview[:140],
             }

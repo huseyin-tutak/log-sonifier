@@ -26,6 +26,7 @@ _KIND_STYLES: dict[str, str] = {
     "error": "red",
     "warn": "yellow",
     "anomaly": "magenta",
+    "novelty": "bright_magenta",
     "recovery": "bold bright_green",
     "success": "green",
     "idle": "cyan",
@@ -34,7 +35,9 @@ _KIND_STYLES: dict[str, str] = {
 }
 
 _FILTER_MODES: tuple[str, ...] = ("all", "warn+", "error")
-_WARN_PLUS_KINDS: frozenset[str] = frozenset({"warn", "error", "incident", "anomaly", "recovery"})
+_WARN_PLUS_KINDS: frozenset[str] = frozenset(
+    {"warn", "error", "incident", "anomaly", "novelty", "recovery"}
+)
 _ERROR_ONLY_KINDS: frozenset[str] = frozenset({"error", "incident"})
 
 

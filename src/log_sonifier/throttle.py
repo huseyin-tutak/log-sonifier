@@ -212,6 +212,7 @@ class EventThrottler:
             chord_pitches_hz=event.chord_pitches_hz,
             metric_value=event.metric_value,
             pan=event.pan,
+            service=event.service,
         )
 
     def _escalate_to_incident(self, event: SoundEvent) -> SoundEvent:
@@ -231,6 +232,7 @@ class EventThrottler:
             metric_value=event.metric_value,
             pan=0.0,
             arpeggio_step_ms=48.0,
+            service=event.service,
         )
 
     @staticmethod
@@ -350,6 +352,7 @@ class EventThrottler:
                     metric_value=event.metric_value,
                     pan=event.pan,
                     arpeggio_step_ms=event.arpeggio_step_ms,
+                    service=event.service,
                 )
             return event
 

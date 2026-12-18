@@ -1,6 +1,6 @@
 """log-sonifier: Real-time procedural ambient audio monitor for terminal log streams."""
 
-__version__ = "1.2.0"
+__version__ = "2.0.0"
 
 from log_sonifier.anomaly import AnomalyDetector, AnomalyHit
 from log_sonifier.completions import SUPPORTED_SHELLS, generate_completions
@@ -15,7 +15,9 @@ from log_sonifier.hud import (
 from log_sonifier.init_wizard import render_toml_config, run_init_wizard
 from log_sonifier.network import NetworkListener, parse_listen_spec
 from log_sonifier.notify import AlertNotifier
+from log_sonifier.novelty import NoveltyDetector, NoveltyHit, extract_log_template
 from log_sonifier.osc import OSCSender, encode_osc_message, parse_osc_spec
+from log_sonifier.otlp import OTLPReceiver, parse_otlp_logs_payload, parse_otlp_spec
 from log_sonifier.player import (
     AmbientDrone,
     AudioMixer,
@@ -97,7 +99,10 @@ __all__ = [
     "LiveHUD",
     "MetricPitchMapping",
     "NetworkListener",
+    "NoveltyDetector",
+    "NoveltyHit",
     "OSCSender",
+    "OTLPReceiver",
     "PRIORITY_ANOMALY",
     "PRIORITY_ERROR",
     "PRIORITY_INCIDENT",
@@ -128,6 +133,7 @@ __all__ = [
     "detect_file_encoding",
     "discover_config_path",
     "encode_osc_message",
+    "extract_log_template",
     "format_prometheus_metrics",
     "generate_adsr_envelope",
     "generate_completions",
@@ -145,6 +151,8 @@ __all__ = [
     "pan_mono_to_stereo",
     "parse_listen_spec",
     "parse_osc_spec",
+    "parse_otlp_logs_payload",
+    "parse_otlp_spec",
     "parse_timestamp_seconds",
     "parse_web_spec",
     "quantize_frequency",

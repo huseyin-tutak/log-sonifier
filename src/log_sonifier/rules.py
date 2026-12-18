@@ -171,6 +171,7 @@ class SoundEvent:
     metric_value: float | None = None
     pan: float = 0.0
     arpeggio_step_ms: float = 0.0
+    service: str | None = None
 
     def __post_init__(self) -> None:
         if not self.kind:
@@ -278,6 +279,7 @@ class Rule:
         enable_metric_pitch: bool = True,
         metric_override: float | None = None,
         pan_override: float | None = None,
+        service: str | None = None,
     ) -> SoundEvent:
         """Build the :class:`SoundEvent` associated with this rule."""
         pitch_hz = self.pitch_hz
@@ -309,6 +311,7 @@ class Rule:
             metric_value=metric_value,
             pan=self.pan if pan_override is None else pan_override,
             arpeggio_step_ms=self.arpeggio_step_ms,
+            service=service,
         )
 
 
@@ -861,8 +864,10 @@ def load_rules_from_toml(path: str | Path) -> list[Rule]:
     return rules
 
 
-def _parse_structured_fields(line: str) -> tuple[str | None, float | None, float | None]:
-    """Extract ``(kind, metric_ms, pan)`` from JSON or logfmt lines when present."""
+def _parse_structured_fields(
+    line: str,
+) -> tuple[str | None, float | None, float | None, str | None]:
+    """Extract ``(kind, metric_ms, pan, service)`` from JSON or logfmt lines when present."""
     stripped = line.strip()
 
     # Fast-path JSON log lines (Docker / Kubernetes / structured JSON loggers).
@@ -900,13 +905,15 @@ def _parse_structured_fields(line: str) -> tuple[str | None, float | None, float
                         break
 
             pan: float | None = None
+            service_name: str | None = None
             for key in _JSON_SERVICE_KEYS:
                 svc = obj.get(key)
                 if isinstance(svc, str) and svc.strip():
-                    pan = service_to_pan(svc.strip())
+                    service_name = svc.strip()
+                    pan = service_to_pan(service_name)
                     break
 
-            return (kind, metric_ms, pan)
+            return (kind, metric_ms, pan, service_name)
 
     # Lightweight logfmt extraction (e.g. level=warn service=billing latency=420ms).
     kind_lf: str | None = None
@@ -919,11 +926,13 @@ def _parse_structured_fields(line: str) -> tuple[str | None, float | None, float
             kind_lf = "warn"
 
     pan_lf: float | None = None
+    svc_lf: str | None = None
     svc_match = _LOGFMT_SERVICE_RE.search(line)
     if svc_match is not None:
-        pan_lf = service_to_pan(svc_match.group(1))
+        svc_lf = svc_match.group(1)
+        pan_lf = service_to_pan(svc_lf)
 
-    return (kind_lf, None, pan_lf)
+    return (kind_lf, None, pan_lf, svc_lf)
 
 
 class RuleMatcher:
@@ -1052,8 +1061,14 @@ class RuleMatcher:
         structured_kind: str | None = None
         structured_metric: float | None = None
         structured_pan: float | None = None
+        structured_service: str | None = None
         if self.parse_structured:
-            structured_kind, structured_metric, structured_pan = _parse_structured_fields(clean)
+            (
+                structured_kind,
+                structured_metric,
+                structured_pan,
+                structured_service,
+            ) = _parse_structured_fields(clean)
 
         # If structured JSON/logfmt explicitly classified a known kind, prefer its rule
         # unless a higher-priority regex rule also matches the line.
@@ -1082,6 +1097,7 @@ class RuleMatcher:
             enable_metric_pitch=self.enable_metric_pitch,
             metric_override=structured_metric,
             pan_override=structured_pan,
+            service=structured_service,
         )
         return event, f"rule:{matched_rule.name}({source_tag})"
 
