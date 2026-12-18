@@ -72,6 +72,7 @@ class TuiSnapshot:
     last_kind: str | None = None
     history: tuple[int, ...] = ()
     recent_lines: tuple[tuple[str | None, float | None, str], ...] = ()
+    status_banner: str | None = None
 
 
 def build_tui_layout(snapshot: TuiSnapshot) -> Layout:
@@ -113,8 +114,12 @@ def build_tui_layout(snapshot: TuiSnapshot) -> Layout:
         "Normal Clicks",
         Text("MUTED", style="yellow") if snapshot.normal_muted else Text("ACTIVE", style="green"),
     )
+    tension_pct = int(round(snapshot.drone_tension * 100))
     drone_text = (
-        Text(f"ON  {render_level_bar(snapshot.drone_tension, width=8)}", style="bright_magenta")
+        Text(
+            f"ON  {render_level_bar(snapshot.drone_tension, width=8)} {tension_pct}%",
+            style="bright_magenta",
+        )
         if snapshot.drone_on
         else Text("OFF", style="dim")
     )
@@ -187,23 +192,27 @@ def build_tui_layout(snapshot: TuiSnapshot) -> Layout:
     layout["logs"].update(Panel(log_text, title="Live Log Stream", border_style="green"))
 
     # --- Footer ---
-    footer_text = Text(justify="center", no_wrap=True, overflow="ellipsis")
-    controls = (
-        ("m", "Mute"),
-        ("+/-", "Volume"),
-        ("d", "Drone"),
-        ("p", "Profile"),
-        ("s", "Scale"),
-        ("n", "Normal"),
-        ("t", "Test"),
-        ("Ctrl+C", "Quit"),
-    )
-    for idx, (key, label) in enumerate(controls):
-        if idx > 0:
-            footer_text.append("   ")
-        footer_text.append(f"[{key}]", style="bold cyan")
-        footer_text.append(f" {label}", style="dim")
-    layout["footer"].update(Panel(footer_text, border_style="dim"))
+    if snapshot.status_banner:
+        footer_text = Text(snapshot.status_banner, justify="center", style="bold green")
+        layout["footer"].update(Panel(footer_text, border_style="green"))
+    else:
+        footer_text = Text(justify="center", no_wrap=True, overflow="ellipsis")
+        controls = (
+            ("m", "Mute"),
+            ("+/-", "Volume"),
+            ("d", "Drone"),
+            ("p", "Profile"),
+            ("s", "Scale"),
+            ("n", "Normal"),
+            ("t", "Test"),
+            ("Ctrl+C", "Quit"),
+        )
+        for idx, (key, label) in enumerate(controls):
+            if idx > 0:
+                footer_text.append("   ")
+            footer_text.append(f"[{key}]", style="bold cyan")
+            footer_text.append(f" {label}", style="dim")
+        layout["footer"].update(Panel(footer_text, border_style="dim"))
     return layout
 
 
@@ -314,6 +323,7 @@ class TuiConsole:
         anomalies: int = 0,
         last_metric_ms: float | None = None,
         history: Sequence[int] = (),
+        status_banner: str | None = None,
         force: bool = False,
     ) -> None:
         """Refresh the TUI layout when the refresh interval has elapsed or ``force=True``."""
@@ -351,8 +361,28 @@ class TuiConsole:
             last_kind=last_kind,
             history=tuple(history),
             recent_lines=recent_copy,
+            status_banner=status_banner,
         )
         self._live.update(build_tui_layout(snap), refresh=True)
+
+    def wait_for_dismiss(self) -> None:
+        """Wait for a single key press on interactive terminals before closing the TUI."""
+        if not self._is_tty:
+            return
+        try:
+            import sys as _sys
+
+            if _sys.platform == "win32":
+                import msvcrt
+
+                while msvcrt.kbhit():
+                    msvcrt.getwch()
+                msvcrt.getwch()
+            else:
+                with open("/dev/tty", encoding="utf-8") as tty_fh:
+                    tty_fh.readline()
+        except Exception:
+            return
 
     def stop(self) -> None:
         """Exit the alternate screen cleanly and restore the terminal."""

@@ -50,6 +50,7 @@ _CLI_FLAGS: tuple[str, ...] = (
     "--sample-rate",
     "--hud",
     "--tui",
+    "--hold",
     "--highlight",
     "--keys",
     "--summary",

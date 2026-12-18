@@ -303,6 +303,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Launch a full-screen interactive Rich acoustic mixer & log console on stderr.",
     )
     parser.add_argument(
+        "--hold",
+        action="store_true",
+        help="Keep the --tui screen open after the stream ends until a key is pressed.",
+    )
+    parser.add_argument(
         "--highlight",
         action="store_true",
         help="Colorize WARN/ERROR/SUCCESS lines with ANSI codes on interactive TTY stdout.",
@@ -851,7 +856,7 @@ class _StreamProcessor:
             self._dispatch_event(event, line, reason, pan_override=pan_override)
             self._update_hud(force=False)
 
-    def _update_hud(self, *, force: bool) -> None:
+    def _update_hud(self, *, force: bool, status_banner: str | None = None) -> None:
         mode_label = _audio_mode_label(self._player, self._web, self._osc)
         if self._hud is not None:
             self._hud.update(
@@ -887,13 +892,14 @@ class _StreamProcessor:
                 ),
                 last_metric_ms=self.last_metric_ms,
                 history=self._throttler.rate_history(14),
+                status_banner=status_banner,
                 force=force,
             )
 
-    def refresh_ui(self) -> None:
-        """Force an immediate HUD/TUI repaint (used after live hotkey changes)."""
+    def refresh_ui(self, *, status_banner: str | None = None) -> None:
+        """Force an immediate HUD/TUI repaint (used after live hotkey changes or finish)."""
         with self._lock:
-            self._update_hud(force=True)
+            self._update_hud(force=True, status_banner=status_banner)
 
     def finish(self) -> None:
         with self._lock:
@@ -1531,6 +1537,11 @@ def main(
     finally:
         if hotkeys is not None:
             hotkeys.stop()
+        if tui is not None and args.hold and not interrupted:
+            processor.refresh_ui(
+                status_banner=f"Stream finished (exit={exit_code}) — press any key to close"
+            )
+            tui.wait_for_dismiss()
         if tui is not None:
             tui.stop()
         if hud is not None:
@@ -1552,7 +1563,7 @@ def main(
             idle_alerts=player.idle_alerts_emitted,
         )
 
-    if args.summary and not args.test_sounds:
+    if (args.summary or args.tui) and not args.test_sounds:
         _render_summary(
             err_stream,
             lines_read,

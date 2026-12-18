@@ -564,7 +564,7 @@ def test_cli_tui_preserves_piped_stdout() -> None:
     out = io.StringIO()
     err = io.StringIO()
     rc = main(
-        ["--tui", "--no-audio", "--no-auto-config", "--profile", "pentatonic"],
+        ["--tui", "--hold", "--no-audio", "--no-auto-config", "--profile", "pentatonic"],
         stdin=io.StringIO(sample),
         stdout=out,
         stderr=err,
@@ -572,6 +572,7 @@ def test_cli_tui_preserves_piped_stdout() -> None:
     assert rc == 0
     assert out.getvalue() == sample
     assert "Acoustic Mixer" in err.getvalue()
+    assert "[log-sonifier] lines=2" in err.getvalue()
 
 
 def test_demo_svg_asset_is_valid() -> None:
