@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import sys
 import time
+import types
 import wave
 from pathlib import Path
 
@@ -88,12 +90,13 @@ class TestAudioPlayer:
     def test_headless_audio_device_failure_degrades_gracefully(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import sounddevice as sd
+        fake_sd = types.ModuleType("sounddevice")
 
         def _failing_stream(*_args: object, **_kwargs: object) -> None:
             raise RuntimeError("No default output device")
 
-        monkeypatch.setattr(sd, "OutputStream", _failing_stream)
+        fake_sd.OutputStream = _failing_stream  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
         stderr = io.StringIO()
 
         with AudioPlayer(enable_audio=True, err_stream=stderr) as player:
@@ -224,10 +227,11 @@ class TestAudioPlayer:
     def test_list_audio_devices_handles_backend_errors(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import sounddevice as sd
+        fake_sd = types.ModuleType("sounddevice")
 
         def _broken() -> None:
             raise RuntimeError("PortAudio broken")
 
-        monkeypatch.setattr(sd, "query_devices", _broken)
+        fake_sd.query_devices = _broken  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
         assert list_audio_devices() == []
