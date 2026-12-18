@@ -85,6 +85,26 @@ def parse_timestamp_seconds(line: str) -> float | None:
         return None
 
 
+def _detect_file_encoding(path: Path) -> str | None:
+    """Detect UTF-16 LE/BE or UTF-8 BOM (common with Windows PowerShell ``>`` redirects)."""
+    with path.open("rb") as fh:
+        head = fh.read(4)
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    if head.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    return None
+
+
+def _iter_replay_lines(path: Path) -> list[bytes]:
+    encoding = _detect_file_encoding(path)
+    if encoding is not None:
+        with path.open("r", encoding=encoding, errors="replace") as fh:
+            return [line.encode("utf-8") for line in fh if line]
+    with path.open("rb") as fh:
+        return [raw for raw in fh if raw]
+
+
 def replay_log_file(
     path: Path,
     on_line: Callable[[bytes], None],
@@ -95,6 +115,9 @@ def replay_log_file(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> int:
     """Replay a historical log file honoring timestamp deltas scaled by ``speed``.
+
+    Automatically handles UTF-8, UTF-8-BOM, and UTF-16 LE/BE files (such as logs
+    captured with Windows PowerShell 5.1 ``>`` redirection).
 
     Args:
         path: Path to the log file to replay.
@@ -112,25 +135,22 @@ def replay_log_file(
     count = 0
     prev_ts: float | None = None
 
-    with path.open("rb") as fh:
-        for raw_line in fh:
-            if not raw_line:
-                continue
-            text = raw_line.decode("utf-8", errors="replace")
-            ts = parse_timestamp_seconds(text)
+    for raw_line in _iter_replay_lines(path):
+        text = raw_line.decode("utf-8", errors="replace")
+        ts = parse_timestamp_seconds(text)
 
-            if count > 0:
-                if ts is not None and prev_ts is not None and ts >= prev_ts:
-                    delay = min(max_gap_s, (ts - prev_ts) / speed)
-                else:
-                    delay = min(max_gap_s, default_interval_s / speed)
-                if delay > 0.0005:
-                    sleep_fn(delay)
+        if count > 0:
+            if ts is not None and prev_ts is not None and ts >= prev_ts:
+                delay = min(max_gap_s, (ts - prev_ts) / speed)
+            else:
+                delay = min(max_gap_s, default_interval_s / speed)
+            if delay > 0.0005:
+                sleep_fn(delay)
 
-            if ts is not None:
-                prev_ts = ts
+        if ts is not None:
+            prev_ts = ts
 
-            on_line(raw_line)
-            count += 1
+        on_line(raw_line)
+        count += 1
 
     return count

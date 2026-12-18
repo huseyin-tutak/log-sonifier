@@ -510,6 +510,34 @@ class TestReplayCoalescingAndMetrics:
         assert code == 0
         assert "ERROR big gap later" in stdout.getvalue()
 
+        # Windows PowerShell 5.1 `>` writes UTF-16 LE with BOM; replay must decode cleanly.
+        utf16_file = tmp_path / "powershell_utf16.log"
+        utf16_file.write_bytes(
+            (
+                "2026-12-18T10:00:00.000Z INFO hello\n"
+                "2026-12-18T10:00:00.500Z ERROR boom\n"
+            ).encode("utf-16")
+        )
+        u16_out = io.StringIO()
+        u16_err = io.StringIO()
+        code2 = main(
+            [
+                "--no-audio",
+                "--no-auto-config",
+                "--replay",
+                str(utf16_file),
+                "--speed",
+                "10000",
+                "--summary",
+            ],
+            stdout=u16_out,
+            stderr=u16_err,
+        )
+        assert code2 == 0
+        assert "\ufffd" not in u16_out.getvalue()
+        assert "lines=2 matched=2" in u16_err.getvalue()
+        assert "errors=1" in u16_err.getvalue()
+
     def test_web_bridge_prometheus_metrics_endpoint(self) -> None:
         sample = {
             "log_sonifier_lines_total": 42.0,

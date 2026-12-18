@@ -13,3 +13,4 @@ build/
 session.md
 session.json
 log-sonifier.toml
+*.log
