@@ -21,6 +21,11 @@ from log_sonifier.player import (
     list_audio_devices,
     write_wav_timeline,
 )
+from log_sonifier.replay import (
+    StackTraceCoalescer,
+    parse_timestamp_seconds,
+    replay_log_file,
+)
 from log_sonifier.report import SessionReport
 from log_sonifier.rules import (
     PRIORITY_ANOMALY,
@@ -60,9 +65,9 @@ from log_sonifier.synth import (
     synthesize_tone,
 )
 from log_sonifier.throttle import EventThrottler, ThrottleStats
-from log_sonifier.web import WebBridgeServer, parse_web_spec
+from log_sonifier.web import WebBridgeServer, format_prometheus_metrics, parse_web_spec
 
-__version__ = "0.3.0"
+__version__ = "1.0.0"
 
 __all__ = [
     "ADSR",
@@ -90,6 +95,7 @@ __all__ = [
     "SUPPORTED_SHELLS",
     "SessionReport",
     "SoundEvent",
+    "StackTraceCoalescer",
     "StreamingWavWriter",
     "ThrottleStats",
     "VALID_PROFILES",
@@ -102,6 +108,7 @@ __all__ = [
     "default_metric_mapping",
     "default_rules",
     "discover_config_path",
+    "format_prometheus_metrics",
     "generate_adsr_envelope",
     "generate_completions",
     "generate_sine_wave",
@@ -113,10 +120,12 @@ __all__ = [
     "load_rules_from_toml",
     "pan_mono_to_stereo",
     "parse_listen_spec",
+    "parse_timestamp_seconds",
     "parse_web_spec",
     "quantize_frequency",
     "render_sparkline",
     "render_toml_config",
+    "replay_log_file",
     "run_init_wizard",
     "service_to_pan",
     "soft_limit",

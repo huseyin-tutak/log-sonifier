@@ -20,6 +20,11 @@ from log_sonifier.init_wizard import render_toml_config, run_init_wizard
 from log_sonifier.network import NetworkListener, parse_listen_spec
 from log_sonifier.notify import AlertNotifier
 from log_sonifier.player import AmbientDrone, AudioMixer, AudioPlayer
+from log_sonifier.replay import (
+    StackTraceCoalescer,
+    parse_timestamp_seconds,
+    replay_log_file,
+)
 from log_sonifier.report import SessionReport
 from log_sonifier.rules import (
     PRIORITY_ERROR,
@@ -33,7 +38,11 @@ from log_sonifier.synth import (
     synthesize_event,
 )
 from log_sonifier.throttle import EventThrottler, ThrottleStats
-from log_sonifier.web import WebBridgeServer, parse_web_spec
+from log_sonifier.web import (
+    WebBridgeServer,
+    format_prometheus_metrics,
+    parse_web_spec,
+)
 
 
 class TestArpeggioDroneAndDucking:
@@ -409,3 +418,115 @@ class TestNotifierReportInitAndCompletions:
         assert data["anomalies"] == 1
         assert "anomalies=1" in stderr.getvalue()
         assert DEFAULT_SAMPLE_RATE == 44100
+
+
+class TestReplayCoalescingAndMetrics:
+    def test_stack_trace_coalescer_collapses_python_and_java_frames(self) -> None:
+        coalescer = StackTraceCoalescer(enabled=True)
+        py_trace = [
+            "Traceback (most recent call last):\n",
+            '  File "app.py", line 42, in handle\n',
+            "    return parse(payload)\n",
+            '  File "parser.py", line 10, in parse\n',
+            "    raise ValueError('bad input')\n",
+            "ValueError: bad input\n",
+            "INFO recovered cleanly\n",
+        ]
+        suppressed = [coalescer.should_suppress(line) for line in py_trace]
+        # Only the first Traceback line and the subsequent INFO line trigger sound!
+        assert suppressed == [False, True, True, True, True, True, False]
+        assert coalescer.suppressed_frames == 5
+
+        java_trace = [
+            "java.lang.NullPointerException: boom\n",
+            "\tat com.acme.Service.run(Service.java:18)\n",
+            "\tat com.acme.Main.main(Main.java:7)\n",
+            "Caused by: java.io.IOException: closed\n",
+            "INFO next request ok\n",
+        ]
+        java_sup = [coalescer.should_suppress(line) for line in java_trace]
+        assert java_sup == [False, True, True, True, False]
+
+    def test_cli_coalesces_traceback_while_preserving_full_stdout(self) -> None:
+        trace_payload = (
+            "Traceback (most recent call last):\n"
+            '  File "app.py", line 12, in main\n'
+            "    run()\n"
+            "RuntimeError: crash\n"
+            "INFO healthy again\n"
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        code = main(
+            ["--no-audio", "--no-auto-config", "--summary"],
+            stdin=io.StringIO(trace_payload),
+            stdout=stdout,
+            stderr=stderr,
+        )
+        assert code == 0
+        # Full traceback forwarded verbatim to stdout, but only 2 events matched (Traceback + INFO)
+        assert stdout.getvalue() == trace_payload
+        assert "lines=5 matched=2" in stderr.getvalue()
+
+    def test_replay_log_file_scales_timestamp_deltas_and_caps_gaps(self, tmp_path: Path) -> None:
+        log_file = tmp_path / "incident.log"
+        log_file.write_text(
+            "2026-12-18T10:00:00.000Z INFO start\n"
+            "2026-12-18T10:00:01.000Z WARN warming up\n"
+            "2026-12-18T11:00:01.000Z ERROR big gap later\n",
+            encoding="utf-8",
+        )
+        assert parse_timestamp_seconds("2026-12-18T10:00:00.000Z INFO x") is not None
+        assert parse_timestamp_seconds("no timestamp here") is None
+
+        sleeps: list[float] = []
+        seen: list[bytes] = []
+        count = replay_log_file(
+            log_file,
+            seen.append,
+            speed=10.0,
+            max_gap_s=0.5,
+            sleep_fn=sleeps.append,
+        )
+        assert count == 3
+        assert len(seen) == 3
+        # 1.0s / 10 = 0.1s, then 3600s / 10 capped to max_gap_s = 0.5s
+        assert sleeps == [pytest.approx(0.1, abs=0.01), pytest.approx(0.5, abs=0.01)]
+
+        # End-to-end CLI --replay test
+        stdout = io.StringIO()
+        code = main(
+            [
+                "--no-audio",
+                "--no-auto-config",
+                "--replay",
+                str(log_file),
+                "--speed",
+                "10000",
+            ],
+            stdout=stdout,
+            stderr=io.StringIO(),
+        )
+        assert code == 0
+        assert "ERROR big gap later" in stdout.getvalue()
+
+    def test_web_bridge_prometheus_metrics_endpoint(self) -> None:
+        sample = {
+            "log_sonifier_lines_total": 42.0,
+            "log_sonifier_errors_total": 3.0,
+            "log_sonifier_last_latency_ms": 120.5,
+        }
+        text = format_prometheus_metrics(sample)
+        assert "# TYPE log_sonifier_lines_total counter" in text
+        assert "log_sonifier_errors_total 3.0" in text
+
+        bridge = WebBridgeServer("127.0.0.1:0", metrics_provider=lambda: sample)
+        url = bridge.start()
+        try:
+            with urllib.request.urlopen(f"{url}metrics", timeout=3.0) as resp:
+                assert resp.status == 200
+                body = resp.read().decode("utf-8")
+                assert "log_sonifier_lines_total 42.0" in body
+                assert "log_sonifier_last_latency_ms 120.5" in body
+        finally:
+            bridge.stop()

@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import BinaryIO, TextIO
+from typing import BinaryIO, TextIO, cast
 
 from log_sonifier import __version__
 from log_sonifier.anomaly import AnomalyDetector
@@ -21,6 +21,7 @@ from log_sonifier.init_wizard import run_init_wizard
 from log_sonifier.network import NetworkListener
 from log_sonifier.notify import AlertNotifier
 from log_sonifier.player import AudioPlayer, list_audio_devices
+from log_sonifier.replay import StackTraceCoalescer, replay_log_file
 from log_sonifier.report import SessionReport
 from log_sonifier.rules import (
     PRIORITY_INCIDENT,
@@ -188,6 +189,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Prefix output lines with [filename] when following multiple files.",
     )
     parser.add_argument(
+        "--replay",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Replay a timestamped historical log file acoustically (post-mortem scrubbing).",
+    )
+    parser.add_argument(
+        "--speed",
+        type=float,
+        default=1.0,
+        help="Playback speed multiplier for --replay (e.g. 5.0 or 10.0; default: 1.0).",
+    )
+    parser.add_argument(
+        "--no-coalesce-traces",
+        action="store_true",
+        help="Disable collapsing multi-line stack traces into a single acoustic error event.",
+    )
+    parser.add_argument(
         "--listen",
         default=None,
         metavar="PROTO:[HOST:]PORT",
@@ -329,6 +348,8 @@ def _split_run_command(argv: Sequence[str]) -> tuple[list[str], list[str] | None
         "--idle-alert",
         "-f",
         "--follow",
+        "--replay",
+        "--speed",
         "--listen",
         "--web",
         "--webhook",
@@ -409,9 +430,10 @@ def _emit_device_list(out_stream: TextIO) -> int:
         return 0
     for dev in devices:
         marker = "*" if dev["is_default"] else " "
+        sr_raw = dev["default_samplerate"]
+        sr_hz = int(sr_raw) if isinstance(sr_raw, (int, float)) else DEFAULT_SAMPLE_RATE
         out_stream.write(
-            f"{marker} [{dev['id']}] {dev['name']} "
-            f"(ch={dev['channels']}, sr={int(dev['default_samplerate'])}Hz)\n"  # type: ignore[arg-type]
+            f"{marker} [{dev['id']}] {dev['name']} (ch={dev['channels']}, sr={sr_hz}Hz)\n"
         )
     out_stream.flush()
     return 0
@@ -479,6 +501,7 @@ class _StreamProcessor:
         report: SessionReport | None = None,
         notifier: AlertNotifier | None = None,
         web_bridge: WebBridgeServer | None = None,
+        coalesce_traces: bool = True,
         highlight: bool = False,
         hot_reload: bool = False,
     ) -> None:
@@ -492,6 +515,7 @@ class _StreamProcessor:
         self._report = report
         self._notifier = notifier
         self._web = web_bridge
+        self._coalescer = StackTraceCoalescer(enabled=coalesce_traces)
         stdout_tty = bool(getattr(out_stream, "isatty", lambda: False)())
         self._highlight = highlight and stdout_tty
         self._hot_reload = hot_reload
@@ -499,6 +523,25 @@ class _StreamProcessor:
         self._lock = threading.Lock()
         self.lines_read: int = 0
         self.last_metric_ms: float | None = None
+
+    def metrics_snapshot(self) -> dict[str, float]:
+        """Return current counters formatted for the Prometheus ``/metrics`` endpoint."""
+        with self._lock:
+            stats = self._throttler.stats
+            data: dict[str, float] = {
+                "log_sonifier_lines_total": float(self.lines_read),
+                "log_sonifier_events_played_total": float(self._player.synthesized_events),
+                "log_sonifier_events_throttled_total": float(stats.total_dropped),
+                "log_sonifier_warnings_total": float(stats.warn_seen),
+                "log_sonifier_errors_total": float(stats.error_seen),
+                "log_sonifier_incidents_total": float(stats.incident_emitted),
+                "log_sonifier_anomalies_total": float(
+                    self._anomaly.anomalies_detected if self._anomaly is not None else 0
+                ),
+            }
+            if self.last_metric_ms is not None:
+                data["log_sonifier_last_latency_ms"] = float(self.last_metric_ms)
+            return data
 
     def _maybe_reload_rules(self) -> None:
         if not self._hot_reload:
@@ -582,7 +625,8 @@ class _StreamProcessor:
             self._player.notify_activity()
 
             text_line = raw_line.decode("utf-8", errors="replace")
-            event = self._matcher.match(text_line)
+            suppressed = self._coalescer.should_suppress(text_line)
+            event = None if suppressed else self._matcher.match(text_line)
             kind: str | None = event.kind if event is not None else None
 
             if self._hud is not None:
@@ -595,7 +639,7 @@ class _StreamProcessor:
                 self._out_buf.flush()
             else:
                 decoded_out = to_write.decode("utf-8", errors="replace")
-                self._out_stream.write(decoded_out)  # type: ignore[arg-type]
+                cast(TextIO, self._out_stream).write(decoded_out)
                 self._out_stream.flush()
 
             self._dispatch_event(event, text_line, pan_override=pan_override)
@@ -607,18 +651,20 @@ class _StreamProcessor:
             self._maybe_reload_rules()
             self._player.notify_activity()
 
-            event = self._matcher.match(line)
+            suppressed = self._coalescer.should_suppress(line)
+            event = None if suppressed else self._matcher.match(line)
             kind: str | None = event.kind if event is not None else None
 
             if self._hud is not None:
                 self._hud.clear_line()
 
+            text_out = cast(TextIO, self._out_stream)
             if self._highlight and kind is not None:
                 highlighted = highlight_line_bytes(line.encode("utf-8"), kind).decode("utf-8")
-                self._out_stream.write(highlighted)  # type: ignore[arg-type]
+                text_out.write(highlighted)
             else:
-                self._out_stream.write(line)  # type: ignore[arg-type]
-            self._out_stream.flush()
+                text_out.write(line)
+            text_out.flush()
 
             self._dispatch_event(event, line, pan_override=pan_override)
             self._update_hud(force=False)
@@ -655,22 +701,29 @@ def stream_logs(
     report: SessionReport | None = None,
     notifier: AlertNotifier | None = None,
     web_bridge: WebBridgeServer | None = None,
+    coalesce_traces: bool = True,
     highlight: bool = False,
     hot_reload: bool = False,
+    processor: _StreamProcessor | None = None,
 ) -> int:
     """Pass every line from ``in_stream`` to ``out_stream`` unchanged while sonifying events."""
-    proc = _StreamProcessor(
-        out_stream=out_stream,
-        matcher=matcher,
-        throttler=throttler,
-        player=player,
-        hud=hud,
-        anomaly_detector=anomaly_detector,
-        report=report,
-        notifier=notifier,
-        web_bridge=web_bridge,
-        highlight=highlight,
-        hot_reload=hot_reload,
+    proc = (
+        processor
+        if processor is not None
+        else _StreamProcessor(
+            out_stream=out_stream,
+            matcher=matcher,
+            throttler=throttler,
+            player=player,
+            hud=hud,
+            anomaly_detector=anomaly_detector,
+            report=report,
+            notifier=notifier,
+            web_bridge=web_bridge,
+            coalesce_traces=coalesce_traces,
+            highlight=highlight,
+            hot_reload=hot_reload,
+        )
     )
     in_buf = getattr(in_stream, "buffer", None)
     if in_buf is not None:
@@ -789,23 +842,30 @@ def follow_files(
     from_start: bool = False,
     prefix_source: bool = False,
     poll_interval_s: float = 0.05,
+    coalesce_traces: bool = True,
     highlight: bool = False,
     hot_reload: bool = False,
     stop_predicate: Callable[[], bool] | None = None,
+    processor: _StreamProcessor | None = None,
 ) -> int:
     """Follow one or more log files concurrently, assigning distinct stereo pan positions."""
-    proc = _StreamProcessor(
-        out_stream=out_stream,
-        matcher=matcher,
-        throttler=throttler,
-        player=player,
-        hud=hud,
-        anomaly_detector=anomaly_detector,
-        report=report,
-        notifier=notifier,
-        web_bridge=web_bridge,
-        highlight=highlight,
-        hot_reload=hot_reload,
+    proc = (
+        processor
+        if processor is not None
+        else _StreamProcessor(
+            out_stream=out_stream,
+            matcher=matcher,
+            throttler=throttler,
+            player=player,
+            hud=hud,
+            anomaly_detector=anomaly_detector,
+            report=report,
+            notifier=notifier,
+            web_bridge=web_bridge,
+            coalesce_traces=coalesce_traces,
+            highlight=highlight,
+            hot_reload=hot_reload,
+        )
     )
 
     if len(paths) == 1:
@@ -878,22 +938,29 @@ def run_wrapped_command(
     report: SessionReport | None = None,
     notifier: AlertNotifier | None = None,
     web_bridge: WebBridgeServer | None = None,
+    coalesce_traces: bool = True,
     highlight: bool = False,
     hot_reload: bool = False,
+    processor: _StreamProcessor | None = None,
 ) -> tuple[int, int]:
     """Execute ``command`` directly and sonify its combined stdout/stderr in real time."""
-    proc = _StreamProcessor(
-        out_stream=out_stream,
-        matcher=matcher,
-        throttler=throttler,
-        player=player,
-        hud=hud,
-        anomaly_detector=anomaly_detector,
-        report=report,
-        notifier=notifier,
-        web_bridge=web_bridge,
-        highlight=highlight,
-        hot_reload=hot_reload,
+    proc = (
+        processor
+        if processor is not None
+        else _StreamProcessor(
+            out_stream=out_stream,
+            matcher=matcher,
+            throttler=throttler,
+            player=player,
+            hud=hud,
+            anomaly_detector=anomaly_detector,
+            report=report,
+            notifier=notifier,
+            web_bridge=web_bridge,
+            coalesce_traces=coalesce_traces,
+            highlight=highlight,
+            hot_reload=hot_reload,
+        )
     )
     child = subprocess.Popen(
         list(command),
@@ -1006,7 +1073,18 @@ def main(
             if (args.webhook or args.notify)
             else None
         )
-        web_bridge = WebBridgeServer(args.web) if args.web is not None else None
+        active_proc_ref: list[_StreamProcessor] = []
+
+        def _metrics_provider() -> dict[str, float]:
+            if active_proc_ref:
+                return active_proc_ref[0].metrics_snapshot()
+            return {}
+
+        web_bridge = (
+            WebBridgeServer(args.web, metrics_provider=_metrics_provider)
+            if args.web is not None
+            else None
+        )
         report = SessionReport(profile=profile_label) if args.report is not None else None
 
         def _on_idle() -> None:
@@ -1086,6 +1164,23 @@ def main(
         )
         hotkeys.start()
 
+    coalesce_traces = not args.no_coalesce_traces
+    processor = _StreamProcessor(
+        out_stream=out_stream,
+        matcher=matcher,
+        throttler=throttler,
+        player=player,
+        hud=hud,
+        anomaly_detector=anomaly_detector,
+        report=report,
+        notifier=notifier,
+        web_bridge=web_bridge,
+        coalesce_traces=coalesce_traces,
+        highlight=args.highlight,
+        hot_reload=args.hot_reload,
+    )
+    active_proc_ref.append(processor)
+
     try:
         if args.test_sounds:
             exit_code = _run_sound_preview(
@@ -1094,6 +1189,13 @@ def main(
                 err_stream=err_stream,
                 realtime=not args.no_audio,
             )
+        elif args.replay is not None:
+            lines_read = replay_log_file(
+                args.replay,
+                processor.process_bytes,
+                speed=args.speed,
+            )
+            processor.finish()
         elif wrapped_cmd is not None:
             exit_code, lines_read = run_wrapped_command(
                 wrapped_cmd,
@@ -1102,38 +1204,21 @@ def main(
                 throttler=throttler,
                 player=player,
                 hud=hud,
-                anomaly_detector=anomaly_detector,
-                report=report,
-                notifier=notifier,
-                web_bridge=web_bridge,
-                highlight=args.highlight,
-                hot_reload=args.hot_reload,
+                processor=processor,
             )
         elif args.listen is not None:
-            proc = _StreamProcessor(
-                out_stream=out_stream,
-                matcher=matcher,
-                throttler=throttler,
-                player=player,
-                hud=hud,
-                anomaly_detector=anomaly_detector,
-                report=report,
-                notifier=notifier,
-                web_bridge=web_bridge,
-                highlight=args.highlight,
-                hot_reload=args.hot_reload,
-            )
-            listener = NetworkListener(args.listen, proc.process_bytes)
+            listener = NetworkListener(args.listen, processor.process_bytes)
             err_stream.write(
-                f"[log-sonifier] Listening on {listener.proto}://{listener.host}:{listener.requested_port}\n"
+                f"[log-sonifier] Listening on "
+                f"{listener.proto}://{listener.host}:{listener.requested_port}\n"
             )
             err_stream.flush()
             try:
                 listener.serve_forever()
             finally:
                 listener.stop()
-                proc.finish()
-                lines_read = proc.lines_read
+                processor.finish()
+                lines_read = processor.lines_read
         elif args.follow:
             lines_read = follow_files(
                 args.follow,
@@ -1142,14 +1227,9 @@ def main(
                 throttler=throttler,
                 player=player,
                 hud=hud,
-                anomaly_detector=anomaly_detector,
-                report=report,
-                notifier=notifier,
-                web_bridge=web_bridge,
                 from_start=args.from_start,
                 prefix_source=args.prefix_source,
-                highlight=args.highlight,
-                hot_reload=args.hot_reload,
+                processor=processor,
             )
         else:
             lines_read = stream_logs(
@@ -1159,12 +1239,7 @@ def main(
                 throttler=throttler,
                 player=player,
                 hud=hud,
-                anomaly_detector=anomaly_detector,
-                report=report,
-                notifier=notifier,
-                web_bridge=web_bridge,
-                highlight=args.highlight,
-                hot_reload=args.hot_reload,
+                processor=processor,
             )
     except BrokenPipeError:
         return 0

@@ -101,7 +101,7 @@ def quantize_frequency(freq_hz: float, scale: ScaleName = "none") -> float:
                 best_midi = candidate
 
     snapped = 440.0 * (2.0 ** ((best_midi - 69.0) / 12.0))
-    return round(snapped, 2)
+    return float(round(snapped, 2))
 
 
 def _validate_signal_params(

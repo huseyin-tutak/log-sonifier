@@ -15,6 +15,24 @@ Pipe any long-running build, Docker container, or server log stream into `log-so
 - **Metric-, JSON-, and anomaly-aware acoustics:** Captures `latency=450ms` / JSON `latency_ms` fields for musical pentatonic pitch mapping, pans services across stereo, ducks normal clicks during critical errors (*sidechain ducking*), and detects unexpected Z-score latency spikes automatically—always soft-limited to `[-1.0, 1.0]`.
 - **Non-blocking, O(1) streaming WAV & headless-safe:** Synthesis and stereo mixing run on a background thread (`threading` + `queue` + `sounddevice`) with an LRU waveform cache. Measured throughput exceeds **35,000 lines/sec (~27 µs/line overhead)**.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    IN["stdin / run / --follow / --replay / --listen"] --> PASS["Pass-Through stdout<br/>(+ optional --highlight)"]
+    IN --> COAL["StackTraceCoalescer"]
+    COAL --> MATCH["RuleMatcher<br/>(Regex + JSON/logfmt + Metric Pitch)"]
+    MATCH --> ANOM["AnomalyDetector<br/>(Z-Score Spikes)"]
+    MATCH --> THROT["EventThrottler<br/>(Token Bucket + Error Escalation)"]
+    ANOM --> PLAY["AudioPlayer Worker<br/>(Non-blocking Queue + LRU Synth)"]
+    THROT --> PLAY
+    PLAY --> MIX["Stereo Mixer<br/>(Panning + Drone + Ducking)"]
+    MIX --> SPK["sounddevice Speakers"]
+    MIX --> WAV["Streaming 16-bit WAV"]
+    THROT --> WEB["Web Bridge<br/>(SSE Web Audio + /metrics)"]
+    THROT --> HOOK["Webhooks / Desktop / Report"]
+```
+
 ## Installation
 
 Requires Python 3.11+.
@@ -44,7 +62,10 @@ log-sonifier --follow api.log --follow worker.log --follow db.log --prefix-sourc
 # Listen on UDP/TCP Syslog socket
 log-sonifier --listen udp:5514 --profile http --hud
 
-# Remote SSH browser audio bridge + live oscilloscope (zero extra dependencies)
+# Post-mortem acoustic replay of a historical log at 10x speed
+log-sonifier --replay incident.log --speed 10 --profile pentatonic --hud --report postmortem.md
+
+# Remote SSH browser audio bridge + live oscilloscope + Prometheus /metrics
 log-sonifier --no-audio --web 127.0.0.1:8765 run -- python -u scripts/fake_logs.py
 
 # Build / test runner monitoring (ascending C-major arpeggio on PASSED)
@@ -75,8 +96,10 @@ log-sonifier --profile pentatonic --test-sounds
 | `run -- <cmd...>` | — | Wrap a command directly, streaming stdout/stderr in real time and preserving exit code |
 | `init` | — | Interactive wizard to generate `./log-sonifier.toml` |
 | `-f`, `--follow FILE` | `[]` | Follow one or more files in real time (`tail -f` with rotation + stereo panning; add `--from-start`, `--prefix-source`) |
+| `--replay FILE` / `--speed N` | `None` / `1.0` | Replay a timestamped log file at `Nx` speed for post-mortem acoustic scrubbing |
+| `--no-coalesce-traces` | `False` | Disable collapsing multi-line stack traces into a single acoustic error event |
 | `--listen SPEC` | `None` | Listen for network logs (`udp:PORT`, `tcp:HOST:PORT`) |
-| `--web [HOST:]PORT` | `None` | Start HTTP + SSE browser audio bridge and live Web Audio oscilloscope |
+| `--web [HOST:]PORT` | `None` | Start HTTP + SSE browser audio bridge, live Web Audio oscilloscope, and Prometheus `/metrics` |
 | `--profile NAME` | `ambient` | Built-in profile (`ambient`, `minimal`, `pentatonic`, `build`, `http`, `retro`) |
 | `--rules PATH` | auto | Custom TOML rules (`./log-sonifier.toml` auto-discovered unless `--no-auto-config`; add `--hot-reload`) |
 | `--ignore REGEX` | `[]` | Silence lines matching regex (repeatable) |

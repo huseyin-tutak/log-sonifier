@@ -3,7 +3,7 @@ class LogSonifier < Formula
 
   desc "Real-time procedural ambient audio monitor for terminal log streams"
   homepage "https://github.com/huseyin-tutak/log-sonifier"
-  url "https://github.com/huseyin-tutak/log-sonifier/archive/refs/tags/v0.3.0.tar.gz"
+  url "https://github.com/huseyin-tutak/log-sonifier/archive/refs/tags/v1.0.0.tar.gz"
   license "MIT"
 
   depends_on "portaudio"

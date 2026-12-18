@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import queue
 import threading
+from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -182,11 +183,38 @@ def parse_web_spec(spec: str) -> tuple[str, int]:
     return host, port
 
 
-class WebBridgeServer:
-    """Lightweight HTTP + SSE server streaming :class:`SoundEvent` payloads to browsers."""
+def format_prometheus_metrics(metrics: dict[str, float]) -> str:
+    """Format telemetry counters in Prometheus text exposition format (0.0.4)."""
+    help_map = {
+        "log_sonifier_lines_total": ("Total log lines processed", "counter"),
+        "log_sonifier_events_played_total": ("Total sound events synthesized", "counter"),
+        "log_sonifier_events_throttled_total": ("Total sound events rate-limited", "counter"),
+        "log_sonifier_warnings_total": ("Total warning log lines matched", "counter"),
+        "log_sonifier_errors_total": ("Total error log lines matched", "counter"),
+        "log_sonifier_incidents_total": ("Total escalated error-storm incidents", "counter"),
+        "log_sonifier_anomalies_total": ("Total statistical latency anomalies", "counter"),
+        "log_sonifier_last_latency_ms": ("Most recently captured latency metric in ms", "gauge"),
+    }
+    lines: list[str] = []
+    for name, value in metrics.items():
+        desc, metric_type = help_map.get(name, (name, "gauge"))
+        lines.append(f"# HELP {name} {desc}")
+        lines.append(f"# TYPE {name} {metric_type}")
+        lines.append(f"{name} {value}")
+    return "\n".join(lines) + "\n"
 
-    def __init__(self, spec: str = "127.0.0.1:8765") -> None:
+
+class WebBridgeServer:
+    """Lightweight HTTP + SSE + Prometheus ``/metrics`` server for browser audio & telemetry."""
+
+    def __init__(
+        self,
+        spec: str = "127.0.0.1:8765",
+        *,
+        metrics_provider: Callable[[], dict[str, float]] | None = None,
+    ) -> None:
         self.host, self.requested_port = parse_web_spec(spec)
+        self._metrics_provider = metrics_provider
         self._subscribers: list[queue.Queue[str | None]] = []
         self._sub_lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
@@ -256,6 +284,20 @@ class WebBridgeServer:
                     body = b'{"status":"ok"}'
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/metrics":
+                    metrics = (
+                        bridge._metrics_provider()
+                        if bridge._metrics_provider is not None
+                        else {}
+                    )
+                    body = format_prometheus_metrics(metrics).encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)

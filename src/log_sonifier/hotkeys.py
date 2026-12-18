@@ -20,7 +20,7 @@ class HotkeyListener:
         - ``t``: Play a quick test tone
     """
 
-    def __init__(self, on_key: Callable[[str], None]) -> None:
+    def __init__(self, on_key: Callable[[str], object]) -> None:
         self._on_key = on_key
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -43,20 +43,20 @@ class HotkeyListener:
             self._thread = None
 
     def _run(self) -> None:
-        if os.name == "nt":
+        if sys.platform == "win32":
             self._run_windows()
         else:
             self._run_posix()
 
     def _run_windows(self) -> None:
-        try:
-            import msvcrt
-        except ImportError:
+        if sys.platform != "win32":  # pragma: no cover - Windows-only branch
             return
+        import msvcrt
+
         while not self._stop_event.is_set():
             try:
-                if msvcrt.kbhit():  # type: ignore[attr-defined]
-                    ch = str(msvcrt.getwch())  # type: ignore[attr-defined]
+                if msvcrt.kbhit():
+                    ch = str(msvcrt.getwch())
                     self._on_key(ch)
                 else:
                     time.sleep(0.05)
@@ -64,6 +64,8 @@ class HotkeyListener:
                 return
 
     def _run_posix(self) -> None:  # pragma: no cover - POSIX-only tty branch
+        if sys.platform == "win32":
+            return
         try:
             import select
             import termios

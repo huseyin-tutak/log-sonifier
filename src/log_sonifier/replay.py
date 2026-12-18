@@ -1,0 +1,136 @@
+"""Timestamp-aware post-mortem log replay and multi-line stack trace coalescing."""
+
+from __future__ import annotations
+
+import re
+import time
+from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
+
+_ISO_TS_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?(?:Z|[+-]\d{2}:?\d{2})?)"
+)
+
+_TRACE_START_RE = re.compile(
+    r"^\s*(?:Traceback \(most recent call last\):|"
+    r"[a-zA-Z0-9_.$]+(?:Exception|Error)(?::|\s|$)|"
+    r"panic:|goroutine \d+ \[)",
+    re.IGNORECASE,
+)
+
+_TRACE_CONTINUATION_RE = re.compile(
+    r"^(?:\s+File \".*\", line \d+|"
+    r"\s+at\s+\S+|"
+    r"\s+\.\.\. \d+ more|"
+    r"Caused by:|"
+    r"\s{2,}\S|"
+    r"\t\S)"
+)
+
+
+class StackTraceCoalescer:
+    """Coalesces multi-line stack traces (Python/Java/Go/Node) into a single acoustic event.
+
+    All lines are still forwarded verbatim to ``stdout``; only the acoustic trigger for
+    indented continuation frames is suppressed so a 30-line traceback produces one clear
+    error sound instead of dozens of clicks.
+    """
+
+    def __init__(self, *, enabled: bool = True) -> None:
+        self.enabled = enabled
+        self._in_trace: bool = False
+        self.suppressed_frames: int = 0
+
+    def should_suppress(self, line: str) -> bool:
+        """Return ``True`` if ``line`` is a continuation frame of an active stack trace."""
+        if not self.enabled:
+            return False
+
+        stripped = line.rstrip("\r\n")
+        if not stripped:
+            self._in_trace = False
+            return False
+
+        if self._in_trace:
+            if _TRACE_CONTINUATION_RE.match(stripped):
+                self.suppressed_frames += 1
+                return True
+            # Final exception line directly following Python indented frames (e.g. `ValueError: x`)
+            if re.match(r"^[A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt)\b", stripped):
+                self._in_trace = False
+                self.suppressed_frames += 1
+                return True
+            self._in_trace = False
+
+        if _TRACE_START_RE.search(stripped):
+            self._in_trace = True
+            return False
+
+        return False
+
+
+def parse_timestamp_seconds(line: str) -> float | None:
+    """Extract an ISO-8601 or ``YYYY-MM-DD HH:MM:SS`` timestamp as POSIX seconds."""
+    match = _ISO_TS_RE.search(line)
+    if match is None:
+        return None
+    raw = match.group(1).replace(",", ".")
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def replay_log_file(
+    path: Path,
+    on_line: Callable[[bytes], None],
+    *,
+    speed: float = 1.0,
+    max_gap_s: float = 1.0,
+    default_interval_s: float = 0.02,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> int:
+    """Replay a historical log file honoring timestamp deltas scaled by ``speed``.
+
+    Args:
+        path: Path to the log file to replay.
+        on_line: Callback invoked with each raw line (``bytes``).
+        speed: Playback speed multiplier (e.g. ``10.0`` plays 10x faster than real time).
+        max_gap_s: Maximum wall-clock sleep between two consecutive lines after scaling.
+        default_interval_s: Fallback delay (before speed scaling) when lines lack timestamps.
+        sleep_fn: Injectable sleep function for deterministic tests.
+    """
+    if speed <= 0:
+        raise ValueError(f"speed must be positive, got {speed}")
+    if max_gap_s < 0:
+        raise ValueError(f"max_gap_s must be non-negative, got {max_gap_s}")
+
+    count = 0
+    prev_ts: float | None = None
+
+    with path.open("rb") as fh:
+        for raw_line in fh:
+            if not raw_line:
+                continue
+            text = raw_line.decode("utf-8", errors="replace")
+            ts = parse_timestamp_seconds(text)
+
+            if count > 0:
+                if ts is not None and prev_ts is not None and ts >= prev_ts:
+                    delay = min(max_gap_s, (ts - prev_ts) / speed)
+                else:
+                    delay = min(max_gap_s, default_interval_s / speed)
+                if delay > 0.0005:
+                    sleep_fn(delay)
+
+            if ts is not None:
+                prev_ts = ts
+
+            on_line(raw_line)
+            count += 1
+
+    return count

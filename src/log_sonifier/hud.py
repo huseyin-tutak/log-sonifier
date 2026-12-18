@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from typing import TextIO
 
 from rich.console import Console
-from rich.control import Control, ControlType
+from rich.control import Control
+from rich.segment import ControlType
 from rich.text import Text
 
 from log_sonifier.throttle import ThrottleStats
