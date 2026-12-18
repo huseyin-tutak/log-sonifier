@@ -421,6 +421,21 @@ def _build_idle_alert_event() -> SoundEvent:
     )
 
 
+def _build_heartbeat_event() -> SoundEvent:
+    """Ultra-gentle two-note pulse confirming a healthy, active log stream."""
+    return SoundEvent(
+        kind="heartbeat",
+        pitch_hz=261.63,  # C4
+        chord_pitches_hz=(392.0,),  # G4 warm fifth
+        duration_ms=140.0,
+        gain=0.14,
+        waveform="sine",
+        priority=PRIORITY_WARN,
+        pan=0.0,
+        arpeggio_step_ms=55.0,
+    )
+
+
 class AudioPlayer:
     """Non-blocking stereo audio worker with streaming WAV recording and idle detection.
 
@@ -447,6 +462,7 @@ class AudioPlayer:
         drone_gain: float = 0.06,
         ducking: bool = True,
         idle_alert_s: float | None = None,
+        heartbeat_s: float | None = None,
         on_idle_alert: Callable[[], None] | None = None,
         record_path: str | Path | None = None,
         enable_audio: bool = True,
@@ -465,6 +481,8 @@ class AudioPlayer:
             raise ValueError(f"reverb must be in [0.0, 1.0], got {reverb}")
         if idle_alert_s is not None and idle_alert_s <= 0:
             raise ValueError(f"idle_alert_s must be positive, got {idle_alert_s}")
+        if heartbeat_s is not None and heartbeat_s <= 0:
+            raise ValueError(f"heartbeat_s must be positive, got {heartbeat_s}")
 
         self._volume = float(volume)
         self._muted = False
@@ -475,7 +493,9 @@ class AudioPlayer:
         self.device = device
         self.scale: ScaleName = scale
         self.reverb = float(reverb)
+        self._drone_gain = float(drone_gain)
         self.idle_alert_s = idle_alert_s
+        self.heartbeat_s = heartbeat_s
         self._on_idle_alert = on_idle_alert
         self.record_path = Path(record_path) if record_path is not None else None
         self.enable_audio = enable_audio
@@ -504,12 +524,15 @@ class AudioPlayer:
         self._started_at: float | None = None
         self._last_activity_at: float | None = None
         self._last_idle_alert_at: float | None = None
+        self._last_heartbeat_at: float | None = None
+        self._current_error_rate: float = 0.0
 
         self.audio_available: bool = False
         self.audio_error: str | None = None
         self.dropped_events: int = 0
         self.synthesized_events: int = 0
         self.idle_alerts_emitted: int = 0
+        self.heartbeats_emitted: int = 0
 
     @property
     def volume(self) -> float:
@@ -533,6 +556,23 @@ class AudioPlayer:
             self._volume = round(min(2.0, max(0.0, self._volume + delta)), 2)
             return self._volume
 
+    def toggle_drone(self) -> bool:
+        """Toggle the ambient background drone pad on or off at runtime."""
+        with self._state_lock:
+            if self.drone is None:
+                new_drone = AmbientDrone(
+                    sample_rate=self.sample_rate,
+                    channels=self.channels,
+                    gain=self._drone_gain,
+                )
+                new_drone.set_tension(min(1.0, max(0.0, self._current_error_rate / 0.15)))
+                self.drone = new_drone
+                self.mixer.drone = new_drone
+                return True
+            self.drone = None
+            self.mixer.drone = None
+            return False
+
     def notify_activity(self) -> None:
         """Reset the idle dead-man's timer when any log line arrives."""
         now = self._clock()
@@ -541,9 +581,11 @@ class AudioPlayer:
 
     def set_error_rate(self, error_ratio: float) -> None:
         """Update the ambient drone harmonic tension from the live error ratio (``0.0..1.0``)."""
+        clamped = min(1.0, max(0.0, float(error_ratio)))
+        self._current_error_rate = clamped
         if self.drone is not None:
             # Reach full tension around 15% error rate.
-            self.drone.set_tension(min(1.0, max(0.0, error_ratio / 0.15)))
+            self.drone.set_tension(min(1.0, max(0.0, clamped / 0.15)))
 
     def start(self) -> None:
         """Start the background synthesis thread, WAV stream, and sounddevice output."""
@@ -554,6 +596,7 @@ class AudioPlayer:
         now = self._clock()
         self._started_at = now
         self._last_activity_at = now
+        self._last_heartbeat_at = now
 
         if self.record_path is not None:
             self._wav_writer = StreamingWavWriter(
@@ -690,6 +733,26 @@ class AudioPlayer:
                 except Exception:
                     pass
 
+    def _check_heartbeat(self) -> None:
+        if self.heartbeat_s is None or self._last_activity_at is None:
+            return
+        now = self._clock()
+        # Only emit a healthy heartbeat while logs are actively flowing and error rate is low.
+        if (now - self._last_activity_at) > max(self.heartbeat_s, 10.0):
+            return
+        if self._current_error_rate >= 0.05:
+            return
+        ref = (
+            self._last_heartbeat_at
+            if self._last_heartbeat_at is not None
+            else (self._started_at or now)
+        )
+        if (now - ref) >= self.heartbeat_s:
+            self._last_heartbeat_at = now
+            self.heartbeats_emitted += 1
+            offset_s = max(0.0, now - (self._started_at or now))
+            self._emit_synthesized(offset_s, _build_heartbeat_event())
+
     def _run_worker(self) -> None:
         while True:
             try:
@@ -698,6 +761,7 @@ class AudioPlayer:
                 if self._stop_event.is_set():
                     break
                 self._check_idle_alert()
+                self._check_heartbeat()
                 continue
 
             if item is None:
@@ -707,6 +771,7 @@ class AudioPlayer:
             offset_s, event = item
             try:
                 self._emit_synthesized(offset_s, event)
+                self._check_heartbeat()
             finally:
                 self._queue.task_done()
 

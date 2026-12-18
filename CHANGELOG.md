@@ -5,12 +5,21 @@ All notable changes to `log-sonifier` are documented in this file.
 ## [1.0.0] - 2026-12-18
 
 ### Added
-- **Post-mortem log replay (`--replay FILE --speed N`):** Replays historical timestamped logs at `1x`–`20x` speed with capped idle gaps so engineers can scrub incidents by ear.
+- **Post-mortem log replay (`--replay FILE --speed N`):** Replays historical logs (ISO-8601, Nginx/Apache CLF, RFC 3164 Syslog, JSON/logfmt Unix epochs, and UTF-16 BOM files) at `1x`–`20x` speed with capped idle gaps.
 - **Multi-line stack trace coalescing:** Automatically collapses indented Python/Java/Go/Node traceback continuation lines into a single acoustic error event while forwarding every line verbatim (`--no-coalesce-traces` to disable).
-- **Prometheus `/metrics` endpoint:** Exposes `log_sonifier_*` counters and `log_sonifier_last_latency_ms` gauge on `--web`.
+- **Zero-dependency OSC 1.0 UDP output (`--osc HOST:PORT`):** Broadcasts `/log_sonifier/event`, `/log_sonifier/error_rate`, and `/log_sonifier/latency` for Sonic Pi, SuperCollider, TouchDesigner, VCV Rack, and DAWs.
+- **New built-in profiles (`k8s`, `database`):** Tailored acoustic cues for Kubernetes pod lifecycles and database health/deadlocks.
+- **Smart error deduplication & novelty boost:** Normalizes repeated error signatures so identical floods stay subdued while brand-new failure modes immediately stand out.
+- **Command exit-code completion fanfare:** Plays an ascending major arpeggio on exit `0` or descending minor triad on non-zero exit for `run -- <cmd>` (`--no-exit-chime` to disable).
+- **Rule validator (`log-sonifier check FILE`) & diagnostic mode (`--explain`):** Validates custom TOML rule files and explains per-line matching, suppression, and rate-limiting on `stderr`.
+- **Healthy system heartbeat (`--heartbeat SECONDS`):** Gentle periodic reassurance pulse during healthy active streams (`<5%` error rate).
+- **Upgraded Web Audio Bridge (`--web`):** Adds volume slider, FFT frequency spectrum / oscilloscope toggle, error-rate-synced browser ambient drone, connection status pill, test tone button, and Prometheus `/metrics`.
+- **Enriched telemetry reports (`--report`):** Adds Top 5 normalized error & warning signatures and error-density sparkline timeline alongside `p50`/`p95`/`p99` latency.
+- **Expanded live hotkeys (`--keys`):** Adds `d` (toggle ambient drone) and `p` (cycle built-in profiles) alongside `m`, `+`, `-`, `n`, `t`.
 - **Open-source community files:** `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, GitHub issue templates, and Mermaid architecture diagram in `README.md`.
 
 ### Fixed
+- Added automatic UTF-16 LE/BE and UTF-8 BOM decoding for both `--replay` and `--follow` (fixing Windows PowerShell 5.1 `>` redirected logs) as well as BOM-safe `stdin` rule matching.
 - Resolved all cross-platform `mypy --strict` findings across Linux, Windows, and macOS (`rich.segment.ControlType`, `sys.platform` guards, typed stream writers).
 
 ## [0.3.0] - 2026-12-18

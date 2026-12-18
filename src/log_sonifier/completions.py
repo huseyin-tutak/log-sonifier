@@ -29,6 +29,7 @@ _CLI_FLAGS: tuple[str, ...] = (
     "--anomaly-z",
     "--no-anomaly",
     "--idle-alert",
+    "--heartbeat",
     "--follow",
     "--from-start",
     "--prefix-source",
@@ -37,9 +38,12 @@ _CLI_FLAGS: tuple[str, ...] = (
     "--no-coalesce-traces",
     "--listen",
     "--web",
+    "--osc",
     "--webhook",
     "--notify",
     "--report",
+    "--explain",
+    "--no-exit-chime",
     "--test-sounds",
     "--record",
     "--no-audio",
@@ -53,6 +57,7 @@ _CLI_FLAGS: tuple[str, ...] = (
     "--help",
     "run",
     "init",
+    "check",
 )
 
 
@@ -102,6 +107,7 @@ def generate_completions(shell: str) -> str:
             f"complete -c log-sonifier -l scale -xa '{scales}'",
             "complete -c log-sonifier -n '__fish_use_subcommand' -a 'run' -d 'Wrap a command'",
             "complete -c log-sonifier -n '__fish_use_subcommand' -a 'init' -d 'Create config'",
+            "complete -c log-sonifier -n '__fish_use_subcommand' -a 'check' -d 'Validate TOML'",
         ]
         for flag in _CLI_FLAGS:
             if flag.startswith("--") and flag not in ("--profile", "--scale"):

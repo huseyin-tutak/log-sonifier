@@ -24,14 +24,31 @@ _DASHBOARD_HTML = """<!doctype html>
     margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     background: #0b1018; color: #e2e8f0; padding: 20px;
   }
-  .wrap { max-width: 900px; margin: 0 auto; }
-  header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .wrap { max-width: 960px; margin: 0 auto; }
+  header {
+    display: flex; flex-wrap: wrap; justify-content: space-between;
+    align-items: center; gap: 10px;
+  }
+  .title-row { display: flex; align-items: center; gap: 10px; }
   h1 { font-size: 18px; margin: 0; color: #38bdf8; }
+  .badge {
+    font-size: 11px; padding: 3px 8px; border-radius: 999px;
+    background: #1e293b; color: #facc15; border: 1px solid #334155;
+  }
+  .badge.ok { background: #052e16; color: #4ade80; border-color: #166534; }
+  .badge.err { background: #450a0a; color: #f87171; border-color: #991b1b; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   button {
     background: #0284c7; color: #fff; border: 0; border-radius: 6px;
-    padding: 8px 14px; font: inherit; cursor: pointer; font-weight: 600;
+    padding: 7px 12px; font: inherit; font-size: 12px; cursor: pointer; font-weight: 600;
   }
-  button.active { background: #16a34a; }
+  button.secondary { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; }
+  button.active { background: #16a34a; color: #fff; border-color: #16a34a; }
+  .vol-wrap {
+    display: flex; align-items: center; gap: 6px; font-size: 12px; color: #94a3b8;
+    background: #111827; border: 1px solid #1f2937; border-radius: 6px; padding: 5px 10px;
+  }
+  input[type=range] { width: 90px; accent-color: #38bdf8; }
   .stats {
     display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
     gap: 10px; margin: 16px 0;
@@ -43,7 +60,7 @@ _DASHBOARD_HTML = """<!doctype html>
   .val { font-size: 20px; font-weight: 700; margin-top: 4px; }
   .err { color: #f87171; } .warn { color: #facc15; } .anom { color: #c084fc; }
   canvas {
-    width: 100%; height: 180px; background: #060a10; border: 1px solid #1f2937;
+    width: 100%; height: 190px; background: #060a10; border: 1px solid #1f2937;
     border-radius: 8px; display: block;
   }
   #feed {
@@ -56,8 +73,19 @@ _DASHBOARD_HTML = """<!doctype html>
 <body>
 <div class="wrap">
   <header>
-    <h1>log-sonifier // live remote audio bridge</h1>
-    <button id="audioBtn">Enable Browser Audio</button>
+    <div class="title-row">
+      <h1>log-sonifier // live audio bridge</h1>
+      <span id="connBadge" class="badge">Connecting...</span>
+    </div>
+    <div class="controls">
+      <button id="audioBtn">Enable Browser Audio</button>
+      <button id="droneBtn" class="secondary">Drone: Off</button>
+      <button id="viewBtn" class="secondary">View: Scope</button>
+      <button id="testBtn" class="secondary">Test Tone</button>
+      <label class="vol-wrap">Vol <input id="volSlider" type="range" min="0" max="150" value="60" />
+        <span id="volVal">60%</span>
+      </label>
+    </div>
   </header>
   <div class="stats">
     <div class="card"><div class="label">Events</div><div class="val" id="sEvents">0</div></div>
@@ -70,32 +98,111 @@ _DASHBOARD_HTML = """<!doctype html>
     </div>
     <div class="card"><div class="label">Last Pitch</div><div class="val" id="sPitch">—</div></div>
   </div>
-  <canvas id="scope" width="860" height="180"></canvas>
+  <canvas id="scope" width="900" height="190"></canvas>
   <div id="feed"></div>
 </div>
 <script>
 let ctx = null, analyser = null, masterGain = null, enabled = false;
+let droneOn = false, droneNodes = null, viewMode = "scope";
 const counts = { events: 0, warns: 0, errors: 0, anom: 0 };
 const btn = document.getElementById("audioBtn");
+const droneBtn = document.getElementById("droneBtn");
+const viewBtn = document.getElementById("viewBtn");
+const testBtn = document.getElementById("testBtn");
+const volSlider = document.getElementById("volSlider");
+const volVal = document.getElementById("volVal");
+const connBadge = document.getElementById("connBadge");
 const feed = document.getElementById("feed");
 const canvas = document.getElementById("scope");
 const g = canvas.getContext("2d");
 
-btn.onclick = () => {
+function ensureAudio() {
   if (!ctx) {
     ctx = new (window.AudioContext || window.webkitAudioContext)();
     masterGain = ctx.createGain();
-    masterGain.gain.value = 0.6;
+    masterGain.gain.value = Number(volSlider.value) / 100;
     analyser = ctx.createAnalyser();
     analyser.fftSize = 1024;
     masterGain.connect(analyser);
     analyser.connect(ctx.destination);
-    drawScope();
+    drawVisual();
   }
+  if (ctx.state === "suspended") ctx.resume();
+}
+
+function startDrone() {
+  if (!ctx || droneNodes) return;
+  const freqs = [65.41, 98.0, 164.81, 92.5, 155.56];
+  const oscs = [], gains = [];
+  const rootGain = ctx.createGain();
+  rootGain.gain.value = 0.045;
+  rootGain.connect(masterGain);
+  freqs.forEach((f, idx) => {
+    const o = ctx.createOscillator();
+    const gn = ctx.createGain();
+    o.type = "sine"; o.frequency.value = f;
+    gn.gain.value = idx === 0 ? 0.5 : (idx < 3 ? 0.3 : 0.0);
+    o.connect(gn); gn.connect(rootGain); o.start();
+    oscs.push(o); gains.push(gn);
+  });
+  droneNodes = { oscs, gains, rootGain };
+}
+
+function stopDrone() {
+  if (!droneNodes) return;
+  droneNodes.oscs.forEach(o => { try { o.stop(); } catch (_) {} });
+  droneNodes.rootGain.disconnect();
+  droneNodes = null;
+}
+
+function updateDroneTension(errorRate) {
+  if (!droneNodes || !ctx) return;
+  const t = Math.min(1, Math.max(0, (errorRate || 0) / 0.15));
+  const now = ctx.currentTime;
+  droneNodes.gains[1].gain.setTargetAtTime(0.45 * (1 - t), now, 0.25);
+  droneNodes.gains[2].gain.setTargetAtTime(0.25 * (1 - t), now, 0.25);
+  droneNodes.gains[3].gain.setTargetAtTime(0.45 * t, now, 0.25);
+  droneNodes.gains[4].gain.setTargetAtTime(0.30 * t, now, 0.25);
+}
+
+btn.onclick = () => {
+  ensureAudio();
   enabled = !enabled;
-  if (enabled && ctx.state === "suspended") ctx.resume();
+  if (!enabled) stopDrone();
+  else if (droneOn) startDrone();
   btn.textContent = enabled ? "Audio Active (Mute)" : "Enable Browser Audio";
   btn.classList.toggle("active", enabled);
+};
+
+droneBtn.onclick = () => {
+  ensureAudio();
+  droneOn = !droneOn;
+  if (droneOn && enabled) startDrone(); else stopDrone();
+  droneBtn.textContent = droneOn ? "Drone: On" : "Drone: Off";
+  droneBtn.classList.toggle("active", droneOn);
+};
+
+viewBtn.onclick = () => {
+  viewMode = viewMode === "scope" ? "spectrum" : "scope";
+  viewBtn.textContent = viewMode === "scope" ? "View: Scope" : "View: FFT";
+};
+
+volSlider.oninput = () => {
+  volVal.textContent = volSlider.value + "%";
+  if (masterGain && ctx) {
+    masterGain.gain.setTargetAtTime(Number(volSlider.value) / 100, ctx.currentTime, 0.02);
+  }
+};
+
+testBtn.onclick = () => {
+  ensureAudio();
+  if (!enabled) {
+    enabled = true;
+    btn.textContent = "Audio Active (Mute)";
+    btn.classList.add("active");
+  }
+  playEvent({ kind: "test", pitch_hz: 523.25, frequencies_hz: [523.25, 659.25, 783.99],
+    arpeggio_step_ms: 45, duration_ms: 180, gain: 0.28, waveform: "sine", pan: 0 });
 };
 
 function playEvent(ev) {
@@ -124,10 +231,24 @@ function playEvent(ev) {
   });
 }
 
-function drawScope() {
-  requestAnimationFrame(drawScope);
+function drawVisual() {
+  requestAnimationFrame(drawVisual);
   g.fillStyle = "#060a10"; g.fillRect(0, 0, canvas.width, canvas.height);
   if (!analyser) return;
+  if (viewMode === "spectrum") {
+    const bins = new Uint8Array(analyser.frequencyBinCount);
+    analyser.getByteFrequencyData(bins);
+    const bars = 64;
+    const step = Math.max(1, Math.floor(bins.length / bars));
+    const barW = canvas.width / bars;
+    for (let i = 0; i < bars; i++) {
+      const v = bins[i * step] / 255;
+      const h = v * (canvas.height - 10);
+      g.fillStyle = v > 0.7 ? "#f87171" : (v > 0.4 ? "#c084fc" : "#38bdf8");
+      g.fillRect(i * barW + 1, canvas.height - h, Math.max(2, barW - 2), h);
+    }
+    return;
+  }
   const buf = new Uint8Array(analyser.fftSize);
   analyser.getByteTimeDomainData(buf);
   g.strokeStyle = "#38bdf8"; g.lineWidth = 2; g.beginPath();
@@ -140,6 +261,14 @@ function drawScope() {
 }
 
 const es = new EventSource("/events");
+es.onopen = () => {
+  connBadge.textContent = "Connected";
+  connBadge.className = "badge ok";
+};
+es.onerror = () => {
+  connBadge.textContent = "Reconnecting...";
+  connBadge.className = "badge err";
+};
 es.onmessage = (msg) => {
   const ev = JSON.parse(msg.data);
   counts.events++;
@@ -151,6 +280,7 @@ es.onmessage = (msg) => {
   document.getElementById("sErrors").textContent = counts.errors;
   document.getElementById("sAnom").textContent = counts.anom;
   document.getElementById("sPitch").textContent = ev.pitch_hz.toFixed(0) + " Hz";
+  if (typeof ev.error_rate === "number") updateDroneTension(ev.error_rate);
   playEvent(ev);
   const row = document.createElement("div");
   row.className = "row";
@@ -225,7 +355,13 @@ class WebBridgeServer:
     def url(self) -> str:
         return f"http://{self.host}:{self.bound_port}/"
 
-    def publish(self, event: SoundEvent, *, line_preview: str = "") -> None:
+    def publish(
+        self,
+        event: SoundEvent,
+        *,
+        line_preview: str = "",
+        error_rate: float = 0.0,
+    ) -> None:
         """Broadcast a sound event to all connected SSE clients without blocking."""
         payload = json.dumps(
             {
@@ -238,6 +374,7 @@ class WebBridgeServer:
                 "pan": event.pan,
                 "arpeggio_step_ms": event.arpeggio_step_ms,
                 "metric_value": event.metric_value,
+                "error_rate": round(float(error_rate), 4),
                 "line": line_preview[:140],
             }
         )

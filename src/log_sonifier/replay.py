@@ -5,11 +5,21 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 _ISO_TS_RE = re.compile(
     r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?(?:Z|[+-]\d{2}:?\d{2})?)"
+)
+_CLF_TS_RE = re.compile(
+    r"(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}(?:\s*[+-]\d{4})?)"
+)
+_SYSLOG_TS_RE = re.compile(
+    r"\b([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\b"
+)
+_EPOCH_TS_RE = re.compile(
+    r'(?:["\']?(?:ts|timestamp|time|epoch)["\']?\s*[:=]\s*)(\d{10,13}(?:\.\d+)?)\b',
+    re.IGNORECASE,
 )
 
 _TRACE_START_RE = re.compile(
@@ -71,24 +81,66 @@ class StackTraceCoalescer:
 
 
 def parse_timestamp_seconds(line: str) -> float | None:
-    """Extract an ISO-8601 or ``YYYY-MM-DD HH:MM:SS`` timestamp as POSIX seconds."""
+    """Extract a log timestamp as POSIX seconds.
+
+    Supports ISO-8601, Nginx/Apache Common Log Format (``18/Dec/2026:12:22:19 +0000``),
+    RFC 3164 Syslog (``Dec 18 12:22:19``), and JSON/logfmt Unix epoch fields
+    (``ts=1766060539.5`` or millisecond epochs).
+    """
     match = _ISO_TS_RE.search(line)
-    if match is None:
-        return None
-    raw = match.group(1).replace(",", ".")
-    if raw.endswith("Z"):
-        raw = raw[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(raw)
-        return dt.timestamp()
-    except ValueError:
-        return None
+    if match is not None:
+        raw = match.group(1).replace(",", ".")
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            return datetime.fromisoformat(raw).timestamp()
+        except ValueError:
+            pass
+
+    clf_match = _CLF_TS_RE.search(line)
+    if clf_match is not None:
+        raw_clf = clf_match.group(1).strip()
+        for fmt in ("%d/%b/%Y:%H:%M:%S %z", "%d/%b/%Y:%H:%M:%S"):
+            try:
+                dt = datetime.strptime(raw_clf, fmt)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=UTC)
+                return dt.timestamp()
+            except ValueError:
+                continue
+
+    syslog_match = _SYSLOG_TS_RE.search(line)
+    if syslog_match is not None:
+        raw_sys = " ".join(syslog_match.group(1).split())
+        year = datetime.now(UTC).year
+        try:
+            dt = datetime.strptime(f"{year} {raw_sys}", "%Y %b %d %H:%M:%S").replace(
+                tzinfo=UTC
+            )
+            return dt.timestamp()
+        except ValueError:
+            pass
+
+    epoch_match = _EPOCH_TS_RE.search(line)
+    if epoch_match is not None:
+        try:
+            val = float(epoch_match.group(1))
+            if val > 1e11:  # Millisecond Unix timestamp -> seconds
+                val /= 1000.0
+            return val
+        except ValueError:
+            pass
+
+    return None
 
 
-def _detect_file_encoding(path: Path) -> str | None:
+def detect_file_encoding(path: Path) -> str | None:
     """Detect UTF-16 LE/BE or UTF-8 BOM (common with Windows PowerShell ``>`` redirects)."""
-    with path.open("rb") as fh:
-        head = fh.read(4)
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(4)
+    except OSError:
+        return None
     if head.startswith((b"\xff\xfe", b"\xfe\xff")):
         return "utf-16"
     if head.startswith(b"\xef\xbb\xbf"):
@@ -96,8 +148,11 @@ def _detect_file_encoding(path: Path) -> str | None:
     return None
 
 
+_detect_file_encoding = detect_file_encoding
+
+
 def _iter_replay_lines(path: Path) -> list[bytes]:
-    encoding = _detect_file_encoding(path)
+    encoding = detect_file_encoding(path)
     if encoding is not None:
         with path.open("r", encoding=encoding, errors="replace") as fh:
             return [line.encode("utf-8") for line in fh if line]

@@ -29,7 +29,8 @@ flowchart LR
     PLAY --> MIX["Stereo Mixer<br/>(Panning + Drone + Ducking)"]
     MIX --> SPK["sounddevice Speakers"]
     MIX --> WAV["Streaming 16-bit WAV"]
-    THROT --> WEB["Web Bridge<br/>(SSE Web Audio + /metrics)"]
+    THROT --> WEB["Web Bridge<br/>(SSE Web Audio + FFT + /metrics)"]
+    THROT --> OSC["OSC 1.0 UDP<br/>(Sonic Pi / SuperCollider / DAWs)"]
     THROT --> HOOK["Webhooks / Desktop / Report"]
 ```
 
@@ -38,6 +39,12 @@ flowchart LR
 Requires Python 3.11+.
 
 ```bash
+# Quick isolated CLI install with pipx or uv
+pipx install git+https://github.com/huseyin-tutak/log-sonifier.git
+# or run without installing:
+uvx --from git+https://github.com/huseyin-tutak/log-sonifier.git log-sonifier --test-sounds
+
+# Local editable development install
 python -m venv .venv
 # Windows
 .venv\Scripts\python.exe -m pip install -e ".[dev]"
@@ -74,6 +81,15 @@ log-sonifier --profile build --report session.md --summary run -- pytest -v
 # Incident/anomaly Slack or Discord webhooks + idle dead-man's switch
 log-sonifier --idle-alert 30 --webhook https://hooks.slack.com/services/... --notify --follow app.log
 
+# Validate a custom TOML rule file (ideal for CI)
+log-sonifier check log-sonifier.toml
+
+# Explain per-line rule matches, suppressions, and rate-limiting on stderr
+log-sonifier --profile k8s --explain --no-audio --follow app.log
+
+# Stream live Open Sound Control (OSC 1.0) UDP packets to Sonic Pi / SuperCollider / TouchDesigner
+log-sonifier --profile pentatonic --osc 127.0.0.1:9000 run -- python -u scripts/fake_logs.py
+
 # Audition all sounds of a profile in 2 seconds
 log-sonifier --profile pentatonic --test-sounds
 ```
@@ -88,20 +104,25 @@ log-sonifier --profile pentatonic --test-sounds
 | `build` | Ascending C-major arpeggio on `PASSED`/`BUILT`, warning interval on `SKIPPED`, deep triad on `FAILED` |
 | `http` | HTTP status-code aware (`5xx` error, `4xx` warn, `2xx` click with latency pitch) |
 | `retro` | 8-bit chiptune square/triangle waves |
+| `k8s` | Kubernetes-aware (`OOMKilled`/`CrashLoopBackOff`/`Evicted` error, `Probe failed`/`Unhealthy` warn, `Pod Ready` arpeggio) |
+| `database` | Database-aware (`DEADLOCK`/`lock timeout` error, `slow query`/`replication lag` warn, `checkpoint complete` arpeggio) |
 
 ## Key CLI Options
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `run -- <cmd...>` | — | Wrap a command directly, streaming stdout/stderr in real time and preserving exit code |
+| `run -- <cmd...>` | — | Wrap a command directly, streaming stdout/stderr in real time, preserving exit code, and playing an exit-code fanfare (`--no-exit-chime` to disable) |
 | `init` | — | Interactive wizard to generate `./log-sonifier.toml` |
-| `-f`, `--follow FILE` | `[]` | Follow one or more files in real time (`tail -f` with rotation + stereo panning; add `--from-start`, `--prefix-source`) |
-| `--replay FILE` / `--speed N` | `None` / `1.0` | Replay a timestamped log file at `Nx` speed for post-mortem acoustic scrubbing |
+| `check FILE` | — | Validate TOML syntax, regex rules, and numeric bounds (returns exit code `0` or `2`) |
+| `-f`, `--follow FILE` | `[]` | Follow one or more files in real time (`tail -f` with rotation, UTF-16 BOM detection, and stereo panning; add `--from-start`, `--prefix-source`) |
+| `--replay FILE` / `--speed N` | `None` / `1.0` | Replay historical logs (ISO-8601, Nginx/Apache CLF, Syslog, Unix epoch, UTF-16) at `Nx` speed |
 | `--no-coalesce-traces` | `False` | Disable collapsing multi-line stack traces into a single acoustic error event |
 | `--listen SPEC` | `None` | Listen for network logs (`udp:PORT`, `tcp:HOST:PORT`) |
-| `--web [HOST:]PORT` | `None` | Start HTTP + SSE browser audio bridge, live Web Audio oscilloscope, and Prometheus `/metrics` |
-| `--profile NAME` | `ambient` | Built-in profile (`ambient`, `minimal`, `pentatonic`, `build`, `http`, `retro`) |
+| `--web [HOST:]PORT` | `None` | Start HTTP + SSE browser audio bridge (volume slider, FFT/Scope toggle, synced drone, Prometheus `/metrics`) |
+| `--osc [HOST:]PORT` | `None` | Broadcast zero-dependency UDP OSC 1.0 messages (`/log_sonifier/event`, `/error_rate`, `/latency`) |
+| `--profile NAME` | `ambient` | Built-in profile (`ambient`, `minimal`, `pentatonic`, `build`, `http`, `retro`, `k8s`, `database`) |
 | `--rules PATH` | auto | Custom TOML rules (`./log-sonifier.toml` auto-discovered unless `--no-auto-config`; add `--hot-reload`) |
+| `--explain` | `False` | Print per-line rule matching, suppression, and throttle diagnostics to `stderr` |
 | `--ignore REGEX` | `[]` | Silence lines matching regex (repeatable) |
 | `--scale NAME` | auto | Musical quantization (`none`, `pentatonic`, `minor`, `chromatic`) |
 | `--reverb FLOAT` | `0.2` | Ambient multi-tap reverb wet amount (`0.0`–`1.0`) |
@@ -109,10 +130,11 @@ log-sonifier --profile pentatonic --test-sounds
 | `--no-ducking` | `False` | Disable sidechain ducking during `ERROR`/`incident` alerts |
 | `--anomaly-z FLOAT` | `3.0` | Z-score threshold for statistical latency spike chimes (`--no-anomaly` to disable) |
 | `--idle-alert SEC` | `None` | Play a chime if log flow stalls for `SEC` seconds |
+| `--heartbeat SEC` | `None` | Play a soft pulse every `SEC` seconds while logs flow healthily (`<5%` error rate) |
 | `--webhook URL` / `--notify` | `None` | Rate-limited Slack/Discord JSON webhooks and desktop alerts on incidents/anomalies/stalls |
-| `--report FILE` | `None` | Export session telemetry report (`.json` or `.md`) with `p50`/`p95`/`p99` latency |
+| `--report FILE` | `None` | Export session telemetry report (`.json` or `.md`) with `p50`/`p95`/`p99` latency, top error/warn signatures, and error density sparkline |
 | `--record PATH` | `None` | Stream 16-bit PCM WAV directly to disk (O(1) RAM) |
-| `--hud` / `--highlight` / `--keys` | `False` | Pinned sparkline HUD on `stderr`, ANSI log colorization, live hotkeys (`m`, `+`, `-`, `n`, `t`) |
+| `--hud` / `--highlight` / `--keys` | `False` | Pinned sparkline HUD on `stderr`, ANSI log colorization, live hotkeys (`m`, `+`, `-`, `n`, `d`, `p`, `t`) |
 | `--completions SHELL` | `None` | Print tab-completion script for `bash`, `zsh`, `fish`, or `powershell` |
 | `--test-sounds` / `--list-devices` | `False` | Audition active profile cues / list output audio devices |
 

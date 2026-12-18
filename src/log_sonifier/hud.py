@@ -198,11 +198,17 @@ class LiveHUD:
         history: Sequence[int] = (),
         muted: bool = False,
         volume: float | None = None,
+        profile: str | None = None,
+        audio_mode: str | None = None,
         force: bool = False,
     ) -> None:
         """Redraw the status bar cleanly on the bottom line."""
         if not self._active:
             return
+        if profile is not None:
+            self._profile = profile
+        if audio_mode is not None:
+            self._audio_mode = audio_mode
 
         now = self._clock()
         needs_repin = self._share_tty and not self._visible and rate_lps < 15.0

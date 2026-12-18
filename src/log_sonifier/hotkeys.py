@@ -1,4 +1,4 @@
-"""Optional interactive keyboard shortcuts during live streaming (m, +, -, n, t)."""
+"""Optional interactive keyboard shortcuts during live streaming (m, +, -, n, d, p, t)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ class HotkeyListener:
         - ``+`` / ``=``: Increase volume (+0.1)
         - ``-``: Decrease volume (-0.1)
         - ``n``: Toggle ``mute_normal``
+        - ``d``: Toggle ambient background drone
+        - ``p``: Cycle built-in acoustic profiles
         - ``t``: Play a quick test tone
     """
 
@@ -106,6 +108,8 @@ def handle_hotkey(
     adjust_volume: Callable[[float], float],
     toggle_normal: Callable[[], bool],
     play_test: Callable[[], None],
+    toggle_drone: Callable[[], bool] | None = None,
+    cycle_profile: Callable[[], str] | None = None,
     err_stream: object | None = None,
 ) -> str | None:
     """Dispatch a single hotkey press and return a short action name (or ``None``)."""
@@ -122,6 +126,12 @@ def handle_hotkey(
     if k == "n":
         toggle_normal()
         return "toggle_normal"
+    if k == "d" and toggle_drone is not None:
+        toggle_drone()
+        return "toggle_drone"
+    if k == "p" and cycle_profile is not None:
+        cycle_profile()
+        return "cycle_profile"
     if k == "t":
         play_test()
         return "test"

@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Literal
 
 Waveform = Literal["sine", "triangle", "square"]
-ProfileName = Literal["ambient", "minimal", "pentatonic", "build", "http", "retro"]
+ProfileName = Literal[
+    "ambient", "minimal", "pentatonic", "build", "http", "retro", "k8s", "database"
+]
 PitchScale = Literal["linear", "log"]
 
 VALID_WAVEFORMS: frozenset[str] = frozenset({"sine", "triangle", "square"})
@@ -25,6 +27,8 @@ VALID_PROFILES: tuple[str, ...] = (
     "build",
     "http",
     "retro",
+    "k8s",
+    "database",
 )
 
 # Event priority levels: higher priority events can preempt lower ones in throttling.
@@ -594,6 +598,134 @@ def default_rules(profile: str = "ambient") -> list[Rule]:
             ),
         ]
 
+    if normalized == "k8s":
+        return [
+            Rule.compile(
+                name="k8s_error",
+                pattern=(
+                    r"\b(OOMKilled|CrashLoopBackOff|ImagePullBackOff|ErrImagePull|"
+                    r"CreateContainerConfigError|Evicted|FailedScheduling|"
+                    r"ERROR|CRITICAL|FATAL|PANIC)\b|\b\w*Exception\b"
+                ),
+                kind="error",
+                pitch_hz=174.61,  # F3 dark minor triad
+                chord_pitches_hz=(207.65, 261.63),
+                duration_ms=280.0,
+                gain=0.46,
+                waveform="triangle",
+                priority=PRIORITY_ERROR,
+            ),
+            Rule.compile(
+                name="k8s_warn",
+                pattern=(
+                    r"\b(Unhealthy|BackOff|Probe failed|Terminating|NodeNotReady|"
+                    r"FailedMount|WARN|WARNING)\b"
+                ),
+                kind="warn",
+                pitch_hz=293.66,
+                chord_pitches_hz=(349.23,),
+                duration_ms=140.0,
+                gain=0.28,
+                waveform="triangle",
+                priority=PRIORITY_WARN,
+                pan=0.25,
+                metric_mapping=latency_map,
+            ),
+            Rule.compile(
+                name="k8s_ready",
+                pattern=(
+                    r"\b(Started container|Pod Ready|Successfully assigned|"
+                    r"Successfully pulled|Rollout complete|Scaled up)\b"
+                ),
+                kind="success",
+                pitch_hz=523.25,
+                chord_pitches_hz=(659.25, 783.99),
+                duration_ms=120.0,
+                gain=0.25,
+                waveform="sine",
+                priority=PRIORITY_SUCCESS,
+                pan=-0.2,
+                arpeggio_step_ms=40.0,
+            ),
+            Rule.compile(
+                name="k8s_normal",
+                pattern=r"\S",
+                kind="normal",
+                pitch_hz=493.88,
+                duration_ms=30.0,
+                gain=0.10,
+                waveform="sine",
+                priority=PRIORITY_NORMAL,
+                metric_mapping=latency_map,
+            ),
+        ]
+
+    if normalized == "database":
+        return [
+            Rule.compile(
+                name="db_error",
+                pattern=(
+                    r"\b(DEADLOCK|lock timeout|connection refused|too many connections|"
+                    r"out of shared memory|corrupt|ERROR|FATAL|PANIC)\b|\b\w*Exception\b"
+                ),
+                kind="error",
+                pitch_hz=164.81,  # E3 deep low rumble triad
+                chord_pitches_hz=(196.0, 246.94),
+                duration_ms=290.0,
+                gain=0.46,
+                waveform="triangle",
+                priority=PRIORITY_ERROR,
+            ),
+            Rule.compile(
+                name="db_warn",
+                pattern=(
+                    r"\b(slow query|replication lag|temporary file|seq scan|"
+                    r"autovacuum|WARN|WARNING)\b"
+                ),
+                kind="warn",
+                pitch_hz=277.18,
+                chord_pitches_hz=(329.63,),
+                duration_ms=140.0,
+                gain=0.28,
+                waveform="triangle",
+                priority=PRIORITY_WARN,
+                pan=0.25,
+                metric_mapping=MetricPitchMapping.compile(
+                    min_value=50.0,
+                    max_value=2000.0,
+                    min_pitch_hz=246.94,
+                    max_pitch_hz=554.37,
+                ),
+            ),
+            Rule.compile(
+                name="db_ready",
+                pattern=(
+                    r"\b(checkpoint complete|recovery complete|"
+                    r"ready to accept connections|vacuum complete)\b"
+                ),
+                kind="success",
+                pitch_hz=440.0,
+                chord_pitches_hz=(554.37, 659.25),
+                duration_ms=125.0,
+                gain=0.24,
+                waveform="sine",
+                priority=PRIORITY_SUCCESS,
+                pan=-0.2,
+                arpeggio_step_ms=42.0,
+            ),
+            Rule.compile(
+                name="db_normal",
+                pattern=r"\S",
+                kind="normal",
+                pitch_hz=523.25,
+                duration_ms=30.0,
+                gain=0.10,
+                waveform="sine",
+                priority=PRIORITY_NORMAL,
+                metric_mapping=latency_map,
+            ),
+        ]
+
     supported = ", ".join(repr(p) for p in VALID_PROFILES)
     raise ValueError(f"Unknown profile {profile!r}. Supported profiles: {supported}.")
 
@@ -815,6 +947,9 @@ class RuleMatcher:
             re.compile(pat, re.IGNORECASE) for pat in ignore_patterns
         )
         self._source_path = source_path
+        self._profile_name: str = (
+            source_path.stem if source_path is not None else profile.strip().lower()
+        )
         self._source_mtime_ns: int | None = (
             source_path.stat().st_mtime_ns
             if source_path is not None and source_path.exists()
@@ -822,6 +957,22 @@ class RuleMatcher:
         )
         source_rules = list(rules) if rules is not None else default_rules(profile)
         self._set_rules(source_rules)
+
+    @property
+    def profile_name(self) -> str:
+        """Return the active profile or TOML stem name."""
+        return self._profile_name
+
+    def cycle_profile(self) -> str:
+        """Switch to the next built-in acoustic profile at runtime and return its name."""
+        try:
+            idx = VALID_PROFILES.index(self._profile_name)
+            next_profile = VALID_PROFILES[(idx + 1) % len(VALID_PROFILES)]
+        except ValueError:
+            next_profile = VALID_PROFILES[0]
+        self._profile_name = next_profile
+        self._set_rules(default_rules(next_profile))
+        return next_profile
 
     def _set_rules(self, source_rules: Sequence[Rule]) -> None:
         # Ignore rules run first; then descending priority so ERROR beats WARN beats normal.
@@ -880,26 +1031,29 @@ class RuleMatcher:
         self._source_mtime_ns = mtime_ns
         return True
 
-    def match(self, line: str) -> SoundEvent | None:
-        """Match a single log line and return a :class:`SoundEvent` or ``None``."""
-        if not line or not line.strip():
-            return None
+    def match_with_reason(self, line: str) -> tuple[SoundEvent | None, str]:
+        """Match a log line and return ``(SoundEvent | None, reason_label)`` for ``--explain``."""
+        if not line:
+            return None, "empty"
+        clean = line.lstrip("\ufeff")
+        if not clean.strip():
+            return None, "empty"
 
         # Explicit CLI --ignore patterns always silence the line immediately.
         for pattern in self._ignore_regexes:
-            if pattern.search(line):
-                return None
+            if pattern.search(clean):
+                return None, f"ignored(cli:{pattern.pattern})"
 
         # Check TOML ignore rules before structured/regex matching.
         for rule in self._rules:
-            if rule.ignore and rule.pattern.search(line):
-                return None
+            if rule.ignore and rule.pattern.search(clean):
+                return None, f"ignored(rule:{rule.name})"
 
         structured_kind: str | None = None
         structured_metric: float | None = None
         structured_pan: float | None = None
         if self.parse_structured:
-            structured_kind, structured_metric, structured_pan = _parse_structured_fields(line)
+            structured_kind, structured_metric, structured_pan = _parse_structured_fields(clean)
 
         # If structured JSON/logfmt explicitly classified a known kind, prefer its rule
         # unless a higher-priority regex rule also matches the line.
@@ -907,23 +1061,31 @@ class RuleMatcher:
         for rule in self._rules:
             if rule.ignore:
                 continue
-            if rule.pattern.search(line):
+            if rule.pattern.search(clean):
                 matched_rule = rule
                 break
 
+        source_tag = "regex"
         if structured_kind is not None and structured_kind in self._by_kind:
             structured_rule = self._by_kind[structured_kind]
             if matched_rule is None or structured_rule.priority >= matched_rule.priority:
                 matched_rule = structured_rule
+                source_tag = "structured"
 
         if matched_rule is None:
-            return None
+            return None, "no-match"
         if self.mute_normal and matched_rule.kind == "normal":
-            return None
+            return None, "muted(normal)"
 
-        return matched_rule.to_event(
-            line,
+        event = matched_rule.to_event(
+            clean,
             enable_metric_pitch=self.enable_metric_pitch,
             metric_override=structured_metric,
             pan_override=structured_pan,
         )
+        return event, f"rule:{matched_rule.name}({source_tag})"
+
+    def match(self, line: str) -> SoundEvent | None:
+        """Match a single log line and return a :class:`SoundEvent` or ``None``."""
+        event, _reason = self.match_with_reason(line)
+        return event
