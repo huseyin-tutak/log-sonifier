@@ -2,6 +2,14 @@
 
 All notable changes to `log-sonifier` are documented in this file.
 
+## [2.0.1] - 2026-12-18
+
+### Added
+- **Built-in multi-service showcase (`log-sonifier demo`):** Self-contained 4-phase acoustic demo (`healthy` -> `latency drift` -> `incident burst` -> `recovery`) defaulting to the TUI console, marimba timbre, ambient drone, and novelty detector.
+
+### Fixed
+- **TUI stereo VU & tension gauges on Windows PowerShell 5.1:** Switched bar fill glyphs to crisp `━`/`─` lines to avoid legacy console `░` rendering artifacts, and added descriptive listening-endpoint hints (`--otlp`, `--listen`, `--follow`) to the TUI waiting state.
+
 ## [2.0.0] - 2026-12-18
 
 ### Added

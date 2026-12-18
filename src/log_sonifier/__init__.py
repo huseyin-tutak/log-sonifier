@@ -1,6 +1,6 @@
 """log-sonifier: Real-time procedural ambient audio monitor for terminal log streams."""
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 
 from log_sonifier.anomaly import AnomalyDetector, AnomalyHit
 from log_sonifier.completions import SUPPORTED_SHELLS, generate_completions
