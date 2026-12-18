@@ -17,6 +17,7 @@ from typing import BinaryIO, TextIO, cast
 from log_sonifier import __version__
 from log_sonifier.anomaly import AnomalyDetector
 from log_sonifier.completions import SUPPORTED_SHELLS, generate_completions
+from log_sonifier.demo import run_demo_stream
 from log_sonifier.hotkeys import HotkeyListener, handle_hotkey
 from log_sonifier.hud import LiveHUD, highlight_line_bytes
 from log_sonifier.init_wizard import run_init_wizard
@@ -423,6 +424,58 @@ def _build_check_parser() -> argparse.ArgumentParser:
         "config",
         type=Path,
         help="Path to the TOML rule file to validate.",
+    )
+    return parser
+
+
+def _build_demo_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="log-sonifier demo",
+        description="Launch a self-contained acoustic showcase (kalimba + drone + TUI).",
+    )
+    parser.add_argument(
+        "--duration",
+        type=float,
+        default=15.0,
+        help="Showcase duration in seconds (default: 15.0).",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=VALID_PROFILES,
+        default="pentatonic",
+        help="Acoustic profile for the showcase (default: pentatonic).",
+    )
+    parser.add_argument(
+        "--timbre",
+        choices=VALID_TIMBRES,
+        default="kalimba",
+        help="Instrument timbre for the showcase (default: kalimba).",
+    )
+    parser.add_argument(
+        "--web",
+        default=None,
+        metavar="[HOST:]PORT",
+        help="Also start the Web Audio bridge & 2D Stereo Radar (e.g. 127.0.0.1:8765).",
+    )
+    parser.add_argument(
+        "--no-tui",
+        action="store_true",
+        help="Use compact HUD instead of full-screen TUI.",
+    )
+    parser.add_argument(
+        "--no-drone",
+        action="store_true",
+        help="Disable the ambient background drone pad.",
+    )
+    parser.add_argument(
+        "--no-hold",
+        action="store_true",
+        help="Exit immediately when the demo finishes instead of waiting for a key press.",
+    )
+    parser.add_argument(
+        "--no-audio",
+        action="store_true",
+        help="Disable live speaker playback.",
     )
     return parser
 
@@ -1367,6 +1420,38 @@ def main(
             err_stream=err_stream,
         )
 
+    # Dedicated `log-sonifier demo` self-contained interactive showcase.
+    demo_duration: float | None = None
+    if raw_argv and raw_argv[0] == "demo":
+        d_args = _build_demo_parser().parse_args(raw_argv[1:])
+        demo_duration = d_args.duration
+        synthesized_argv: list[str] = [
+            "--no-auto-config",
+            "--profile",
+            d_args.profile,
+            "--timbre",
+            d_args.timbre,
+            "--novelty",
+            "--novelty-warmup",
+            "10",
+            "--recovery-quiet",
+            "4.0",
+            "--summary",
+        ]
+        if not d_args.no_drone:
+            synthesized_argv.append("--drone")
+        if d_args.no_tui:
+            synthesized_argv.extend(["--hud", "--highlight", "--keys"])
+        else:
+            synthesized_argv.append("--tui")
+            if not d_args.no_hold:
+                synthesized_argv.append("--hold")
+        if d_args.no_audio:
+            synthesized_argv.append("--no-audio")
+        if d_args.web is not None:
+            synthesized_argv.extend(["--web", d_args.web])
+        raw_argv = synthesized_argv
+
     cli_args, wrapped_cmd = _split_run_command(raw_argv)
 
     parser = build_parser()
@@ -1502,6 +1587,18 @@ def main(
         err_stream.flush()
 
     if args.tui and not args.test_sounds:
+        if args.otlp is not None:
+            wait_msg = (
+                f"Listening for OpenTelemetry OTLP POST on http://{args.otlp}/v1/logs "
+                "(send logs from another terminal or OTel Collector)..."
+            )
+        elif args.listen is not None:
+            wait_msg = f"Listening on {args.listen} — waiting for incoming log packets..."
+        elif args.follow:
+            names = ", ".join(p.name for p in args.follow)
+            wait_msg = f"Following {names} — waiting for new log lines..."
+        else:
+            wait_msg = "Waiting for log events..."
         tui = TuiConsole(
             err_stream,
             profile=profile_label,
@@ -1512,6 +1609,7 @@ def main(
             drone_on=player.drone is not None,
             normal_muted=matcher.mute_normal,
             reverb=player.reverb,
+            waiting_message=wait_msg,
         )
         tui.start()
     elif args.hud and not args.test_sounds:
@@ -1578,7 +1676,13 @@ def main(
         hotkeys.start()
 
     try:
-        if args.test_sounds:
+        if demo_duration is not None:
+            lines_read = run_demo_stream(
+                processor.process_bytes,
+                duration_s=demo_duration,
+            )
+            processor.finish()
+        elif args.test_sounds:
             exit_code = _run_sound_preview(
                 matcher=matcher,
                 player=player,

@@ -478,7 +478,7 @@ def test_tui_helpers_and_layout_rendering() -> None:
         render_pan_meter,
     )
 
-    assert render_level_bar(0.5, width=10) == "█████░░░░░"
+    assert render_level_bar(0.5, width=10) == "━━━━━─────"
     assert render_pan_meter(0.0, width=5) == "L ──●── R"
     assert render_pan_meter(-1.0, width=5) == "L ●──── R"
     assert render_pan_meter(1.0, width=5) == "L ────● R"

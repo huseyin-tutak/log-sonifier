@@ -60,6 +60,9 @@ Package manager templates are also included under [`packaging/scoop/`](packaging
 ## Quick Start
 
 ```bash
+# Instant 1-command interactive showcase (kalimba + ambient drone + full-screen TUI)
+log-sonifier demo
+
 # Full-screen interactive TUI acoustic studio (live VU meters, kalimba timbre, filter/pause, hold at end)
 log-sonifier --profile pentatonic --timbre kalimba --drone --tui --hold run -- python -u scripts/fake_logs.py
 

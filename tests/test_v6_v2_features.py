@@ -265,3 +265,16 @@ def test_cli_novelty_mode_detects_new_template_end_to_end() -> None:
     assert rc == 0
     assert out.getvalue() == sample
     assert "novelties=1" in err.getvalue()
+
+
+def test_cli_demo_subcommand_runs_self_contained_showcase() -> None:
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = main(
+        ["demo", "--duration", "0.35", "--no-audio", "--no-hold", "--no-tui"],
+        stdout=out,
+        stderr=err,
+    )
+    assert rc == 0
+    assert '"service":' in out.getvalue()
+    assert "[log-sonifier] lines=" in err.getvalue()

@@ -63,6 +63,7 @@ _CLI_FLAGS: tuple[str, ...] = (
     "--version",
     "--help",
     "run",
+    "demo",
     "docker",
     "k8s",
     "init",

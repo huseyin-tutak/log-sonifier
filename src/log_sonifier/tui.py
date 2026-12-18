@@ -42,10 +42,10 @@ _ERROR_ONLY_KINDS: frozenset[str] = frozenset({"error", "incident"})
 
 
 def render_level_bar(ratio: float, *, width: int = 12) -> str:
-    """Render a compact Unicode bar gauge for a ratio in ``[0.0, 1.0]``."""
+    """Render a crisp Unicode bar gauge for a ratio in ``[0.0, 1.0]``."""
     clamped = min(1.0, max(0.0, float(ratio)))
     filled = int(round(clamped * width))
-    return ("█" * filled) + ("░" * (width - filled))
+    return ("━" * filled) + ("─" * (width - filled))
 
 
 def render_pan_meter(pan: float, *, width: int = 11) -> str:
@@ -87,6 +87,7 @@ class TuiSnapshot:
     history: tuple[int, ...] = ()
     recent_lines: tuple[tuple[str | None, float | None, str], ...] = ()
     status_banner: str | None = None
+    waiting_message: str = "Waiting for log events..."
 
 
 def build_tui_layout(snapshot: TuiSnapshot) -> Layout:
@@ -195,7 +196,7 @@ def build_tui_layout(snapshot: TuiSnapshot) -> Layout:
     # --- Right panel: Live Scrolling Log Stream ---
     log_text = Text(no_wrap=True, overflow="ellipsis")
     if not snapshot.recent_lines:
-        log_text.append("Waiting for log events...", style="dim italic")
+        log_text.append(snapshot.waiting_message, style="dim italic")
     else:
         for idx, (kind, pitch_hz, content) in enumerate(snapshot.recent_lines):
             if idx > 0:
@@ -263,6 +264,7 @@ class TuiConsole:
         normal_muted: bool = False,
         reverb: float = 0.2,
         max_log_lines: int = 28,
+        waiting_message: str = "Waiting for log events...",
         refresh_interval_s: float = 0.08,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -272,6 +274,7 @@ class TuiConsole:
         self._live: Live | None = None
         self._refresh_interval_s = max(0.04, float(refresh_interval_s))
         self._clock = clock
+        self._waiting_message = waiting_message
         self._last_refresh: float = 0.0
         self._lock = threading.Lock()
         self._recent: deque[tuple[str | None, float | None, str]] = deque(maxlen=max_log_lines * 3)
@@ -297,6 +300,7 @@ class TuiConsole:
             rate_lps=0.0,
             stats=ThrottleStats(),
             played_events=0,
+            waiting_message=waiting_message,
         )
 
     @property
@@ -432,6 +436,7 @@ class TuiConsole:
             history=tuple(history),
             recent_lines=recent_copy,
             status_banner=status_banner,
+            waiting_message=self._waiting_message,
         )
         self._live.update(build_tui_layout(snap), refresh=True)
 
