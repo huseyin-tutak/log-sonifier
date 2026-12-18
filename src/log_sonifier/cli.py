@@ -179,12 +179,16 @@ def stream_logs(
             if not raw_line:
                 break
             lines_read += 1
+            if hud is not None:
+                hud.clear_line()
             out_buf.write(raw_line)
             out_buf.flush()
             _process_text_line(raw_line.decode("utf-8", errors="replace"))
     else:
         for line in in_stream:
             lines_read += 1
+            if hud is not None:
+                hud.clear_line()
             out_stream.write(line)  # type: ignore[arg-type]
             out_stream.flush()
             text_line = (
@@ -262,10 +266,12 @@ def main(
 
     player.start()
     if args.hud:
+        stdout_tty = bool(getattr(out_stream, "isatty", lambda: False)())
         hud = LiveHUD(
             err_stream,
             profile=profile_label,
             audio_mode=_audio_mode_label(player),
+            stdout_is_tty=stdout_tty,
         )
         hud.start()
 

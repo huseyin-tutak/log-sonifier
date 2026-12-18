@@ -83,3 +83,34 @@ class TestHud:
         hud.stop()
         # Second stop is a safe no-op.
         hud.stop()
+
+    def test_shared_tty_clears_line_before_stdout_writes(self) -> None:
+        class _FakeTTY(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        err = _FakeTTY()
+        hud = LiveHUD(
+            err,
+            profile="ambient",
+            audio_mode="LIVE",
+            stdout_is_tty=True,
+        )
+        hud.start()
+        assert hud._visible is True
+
+        # Clearing before writing a stdout log line erases the HUD line cleanly.
+        hud.clear_line()
+        assert hud._visible is False
+        assert "\r\x1b[2K" in err.getvalue()
+
+        # Calm rate re-pins the HUD below the newly printed log line.
+        hud.update(
+            lines_read=1,
+            rate_lps=4.0,
+            stats=ThrottleStats(total_seen=1),
+            played_events=1,
+        )
+        assert hud._visible is True
+        hud.stop()
+        assert hud._visible is False
