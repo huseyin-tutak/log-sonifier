@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from collections import deque
@@ -436,9 +437,7 @@ class TuiConsole:
         if not self._is_tty:
             return
         try:
-            import sys as _sys
-
-            if _sys.platform == "win32":
+            if sys.platform == "win32":
                 import msvcrt
 
                 while msvcrt.kbhit():
