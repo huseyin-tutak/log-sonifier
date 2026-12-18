@@ -1,6 +1,6 @@
 """log-sonifier: Real-time procedural ambient audio monitor for terminal log streams."""
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 from log_sonifier.anomaly import AnomalyDetector, AnomalyHit
 from log_sonifier.completions import SUPPORTED_SHELLS, generate_completions
@@ -53,9 +53,13 @@ from log_sonifier.synth import (
     ADSR,
     DEFAULT_SAMPLE_RATE,
     VALID_SCALES,
+    VALID_TIMBRES,
     apply_ambient_reverb,
     clear_synth_cache,
     generate_adsr_envelope,
+    generate_fm_bell,
+    generate_karplus_strong,
+    generate_marimba_tone,
     generate_sine_wave,
     generate_square_wave,
     generate_triangle_wave,
@@ -112,6 +116,7 @@ __all__ = [
     "TuiSnapshot",
     "VALID_PROFILES",
     "VALID_SCALES",
+    "VALID_TIMBRES",
     "WebBridgeServer",
     "__version__",
     "apply_ambient_reverb",
@@ -126,6 +131,9 @@ __all__ = [
     "format_prometheus_metrics",
     "generate_adsr_envelope",
     "generate_completions",
+    "generate_fm_bell",
+    "generate_karplus_strong",
+    "generate_marimba_tone",
     "generate_sine_wave",
     "generate_square_wave",
     "generate_triangle_wave",

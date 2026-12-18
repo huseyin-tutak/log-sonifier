@@ -25,11 +25,16 @@ _KIND_STYLES: dict[str, str] = {
     "error": "red",
     "warn": "yellow",
     "anomaly": "magenta",
+    "recovery": "bold bright_green",
     "success": "green",
     "idle": "cyan",
     "heartbeat": "dim cyan",
     "normal": "white",
 }
+
+_FILTER_MODES: tuple[str, ...] = ("all", "warn+", "error")
+_WARN_PLUS_KINDS: frozenset[str] = frozenset({"warn", "error", "incident", "anomaly", "recovery"})
+_ERROR_ONLY_KINDS: frozenset[str] = frozenset({"error", "incident"})
 
 
 def render_level_bar(ratio: float, *, width: int = 12) -> str:
@@ -65,6 +70,11 @@ class TuiSnapshot:
     rate_lps: float
     stats: ThrottleStats
     played_events: int
+    timbre: str = "synth"
+    vu_left: float = 0.0
+    vu_right: float = 0.0
+    filter_mode: str = "all"
+    paused: bool = False
     anomalies: int = 0
     last_metric_ms: float | None = None
     last_pitch_hz: float | None = None
@@ -109,7 +119,9 @@ def build_tui_layout(snapshot: TuiSnapshot) -> Layout:
     mixer_table.add_column(justify="left")
 
     mixer_table.add_row("Profile", Text(snapshot.profile, style="bold cyan"))
-    mixer_table.add_row("Scale", Text(snapshot.scale, style="white"))
+    mixer_table.add_row(
+        "Timbre / Scale", Text(f"{snapshot.timbre} / {snapshot.scale}", style="white")
+    )
     mixer_table.add_row(
         "Normal Clicks",
         Text("MUTED", style="yellow") if snapshot.normal_muted else Text("ACTIVE", style="green"),
@@ -125,16 +137,15 @@ def build_tui_layout(snapshot: TuiSnapshot) -> Layout:
     )
     mixer_table.add_row("Ambient Drone", drone_text)
     mixer_table.add_row("Reverb Wet", Text(f"{int(round(snapshot.reverb * 100))}%", style="white"))
-    mixer_table.add_row("", "")
 
     err_pct = (
         (snapshot.stats.error_seen / snapshot.lines_read) * 100.0
         if snapshot.lines_read > 0
         else 0.0
     )
-    mixer_table.add_row("Lines Read", Text(f"{snapshot.lines_read:,}", style="bold white"))
     mixer_table.add_row(
-        "Throughput", Text(f"{snapshot.rate_lps * 60.0:.0f} lines/min", style="cyan")
+        "Lines / Rate",
+        Text(f"{snapshot.lines_read:,}  ({snapshot.rate_lps * 60.0:.0f}/min)", style="cyan"),
     )
     mixer_table.add_row(
         "Played / Drop",
@@ -149,28 +160,28 @@ def build_tui_layout(snapshot: TuiSnapshot) -> Layout:
             style="bold red" if snapshot.stats.error_seen else "dim",
         ),
     )
-    mixer_table.add_row(
-        "Incidents",
-        Text(
-            str(snapshot.stats.incident_emitted),
-            style="bold bright_red" if snapshot.stats.incident_emitted else "dim",
-        ),
-    )
-    mixer_table.add_row(
-        "Anomalies",
-        Text(str(snapshot.anomalies), style="bold magenta" if snapshot.anomalies else "dim"),
-    )
+    inc_anom = f"{snapshot.stats.incident_emitted} / {snapshot.anomalies}"
+    has_alert = bool(snapshot.stats.incident_emitted or snapshot.anomalies)
+    inc_style = "bold bright_red" if has_alert else "dim"
+    mixer_table.add_row("Inc / Anom", Text(inc_anom, style=inc_style))
     if snapshot.last_metric_ms is not None:
         mixer_table.add_row(
             "Last Latency", Text(f"{snapshot.last_metric_ms:.0f} ms", style="magenta")
         )
 
-    mixer_table.add_row("", "")
     pitch_label = f"{snapshot.last_pitch_hz:.0f} Hz" if snapshot.last_pitch_hz else "—"
     kind_style = _KIND_STYLES.get(snapshot.last_kind or "normal", "white")
     mixer_table.add_row("Last Pitch", Text(pitch_label, style=kind_style))
     mixer_table.add_row(
         "Stereo Pan", Text(render_pan_meter(snapshot.last_pan), style="bright_cyan")
+    )
+    vu_l_style = "red" if snapshot.vu_left > 0.8 else "bright_green"
+    vu_r_style = "red" if snapshot.vu_right > 0.8 else "bright_green"
+    mixer_table.add_row(
+        "VU Left", Text(render_level_bar(snapshot.vu_left, width=12), style=vu_l_style)
+    )
+    mixer_table.add_row(
+        "VU Right", Text(render_level_bar(snapshot.vu_right, width=12), style=vu_r_style)
     )
 
     layout["mixer"].update(
@@ -189,7 +200,12 @@ def build_tui_layout(snapshot: TuiSnapshot) -> Layout:
             style = _KIND_STYLES.get(kind or "normal", "dim white")
             log_text.append(tag, style="dim cyan" if pitch_hz is not None else "dim")
             log_text.append(content, style=style)
-    layout["logs"].update(Panel(log_text, title="Live Log Stream", border_style="green"))
+    log_title = f"Live Log Stream [filter:{snapshot.filter_mode.upper()}]"
+    if snapshot.paused:
+        log_title += " [PAUSED]"
+    layout["logs"].update(
+        Panel(log_text, title=log_title, border_style="yellow" if snapshot.paused else "green")
+    )
 
     # --- Footer ---
     if snapshot.status_banner:
@@ -199,17 +215,18 @@ def build_tui_layout(snapshot: TuiSnapshot) -> Layout:
         footer_text = Text(justify="center", no_wrap=True, overflow="ellipsis")
         controls = (
             ("m", "Mute"),
-            ("+/-", "Volume"),
+            ("+/-", "Vol"),
             ("d", "Drone"),
+            ("i", "Timbre"),
             ("p", "Profile"),
             ("s", "Scale"),
-            ("n", "Normal"),
+            ("f", "Filter"),
+            ("Space", "Pause"),
             ("t", "Test"),
-            ("Ctrl+C", "Quit"),
         )
         for idx, (key, label) in enumerate(controls):
             if idx > 0:
-                footer_text.append("   ")
+                footer_text.append("  ")
             footer_text.append(f"[{key}]", style="bold cyan")
             footer_text.append(f" {label}", style="dim")
         layout["footer"].update(Panel(footer_text, border_style="dim"))
@@ -236,6 +253,7 @@ class TuiConsole:
         profile: str,
         audio_mode: str,
         scale: str = "none",
+        timbre: str = "synth",
         volume: float = 0.6,
         drone_on: bool = False,
         normal_muted: bool = False,
@@ -252,7 +270,11 @@ class TuiConsole:
         self._clock = clock
         self._last_refresh: float = 0.0
         self._lock = threading.Lock()
-        self._recent: deque[tuple[str | None, float | None, str]] = deque(maxlen=max_log_lines)
+        self._recent: deque[tuple[str | None, float | None, str]] = deque(maxlen=max_log_lines * 3)
+        self._max_visible = max_log_lines
+        self._filter_mode: str = "all"
+        self._paused: bool = False
+        self._frozen_lines: tuple[tuple[str | None, float | None, str], ...] = ()
         self._last_pitch_hz: float | None = None
         self._last_pan: float = 0.0
         self._last_kind: str | None = None
@@ -260,6 +282,7 @@ class TuiConsole:
             profile=profile,
             audio_mode=audio_mode,
             scale=scale,
+            timbre=timbre,
             volume=volume,
             muted=False,
             drone_on=drone_on,
@@ -271,6 +294,40 @@ class TuiConsole:
             stats=ThrottleStats(),
             played_events=0,
         )
+
+    @property
+    def filter_mode(self) -> str:
+        with self._lock:
+            return self._filter_mode
+
+    @property
+    def paused(self) -> bool:
+        with self._lock:
+            return self._paused
+
+    def cycle_filter(self) -> str:
+        """Cycle the right-hand log filter between ``all``, ``warn+``, and ``error``."""
+        with self._lock:
+            idx = _FILTER_MODES.index(self._filter_mode)
+            self._filter_mode = _FILTER_MODES[(idx + 1) % len(_FILTER_MODES)]
+            return self._filter_mode
+
+    def toggle_pause(self) -> bool:
+        """Freeze or resume scrolling of the right-hand log panel while audio keeps running."""
+        with self._lock:
+            self._paused = not self._paused
+            if self._paused:
+                self._frozen_lines = self._filtered_lines_locked()
+            return self._paused
+
+    def _filtered_lines_locked(self) -> tuple[tuple[str | None, float | None, str], ...]:
+        if self._filter_mode == "warn+":
+            rows = [r for r in self._recent if (r[0] or "") in _WARN_PLUS_KINDS]
+        elif self._filter_mode == "error":
+            rows = [r for r in self._recent if (r[0] or "") in _ERROR_ONLY_KINDS]
+        else:
+            rows = list(self._recent)
+        return tuple(rows[-self._max_visible :])
 
     def start(self) -> None:
         """Start the full-screen Rich Live console."""
@@ -320,6 +377,8 @@ class TuiConsole:
         rate_lps: float,
         stats: ThrottleStats,
         played_events: int,
+        timbre: str = "synth",
+        vu_levels: tuple[float, float] = (0.0, 0.0),
         anomalies: int = 0,
         last_metric_ms: float | None = None,
         history: Sequence[int] = (),
@@ -335,7 +394,9 @@ class TuiConsole:
         self._last_refresh = now
 
         with self._lock:
-            recent_copy = tuple(self._recent)
+            recent_copy = self._frozen_lines if self._paused else self._filtered_lines_locked()
+            filter_mode = self._filter_mode
+            paused = self._paused
             last_pitch = self._last_pitch_hz
             last_pan = self._last_pan
             last_kind = self._last_kind
@@ -344,6 +405,7 @@ class TuiConsole:
             profile=profile,
             audio_mode=audio_mode,
             scale=scale,
+            timbre=timbre,
             volume=volume,
             muted=muted,
             drone_on=drone_on,
@@ -354,6 +416,10 @@ class TuiConsole:
             rate_lps=rate_lps,
             stats=stats,
             played_events=played_events,
+            vu_left=vu_levels[0],
+            vu_right=vu_levels[1],
+            filter_mode=filter_mode,
+            paused=paused,
             anomalies=anomalies,
             last_metric_ms=last_metric_ms,
             last_pitch_hz=last_pitch,

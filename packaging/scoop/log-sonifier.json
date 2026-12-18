@@ -1,5 +1,5 @@
 {
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Real-time procedural ambient audio monitor for terminal log streams.",
   "homepage": "https://github.com/huseyin-tutak/log-sonifier",
   "license": "MIT",
@@ -8,8 +8,8 @@
     "Install globally via pipx: pipx install git+https://github.com/huseyin-tutak/log-sonifier.git",
     "Or run directly after pip install: log-sonifier --help"
   ],
-  "url": "https://github.com/huseyin-tutak/log-sonifier/archive/refs/tags/v1.1.0.zip",
-  "extract_dir": "log-sonifier-1.1.0",
+  "url": "https://github.com/huseyin-tutak/log-sonifier/archive/refs/tags/v1.2.0.zip",
+  "extract_dir": "log-sonifier-1.2.0",
   "installer": {
     "script": [
       "python -m venv \"$dir\\.venv\"",

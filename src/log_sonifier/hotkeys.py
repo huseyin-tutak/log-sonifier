@@ -112,9 +112,15 @@ def handle_hotkey(
     toggle_drone: Callable[[], bool] | None = None,
     cycle_profile: Callable[[], str] | None = None,
     cycle_scale: Callable[[], str] | None = None,
+    cycle_timbre: Callable[[], str] | None = None,
+    cycle_filter: Callable[[], str] | None = None,
+    toggle_pause: Callable[[], bool] | None = None,
     err_stream: object | None = None,
 ) -> str | None:
     """Dispatch a single hotkey press and return a short action name (or ``None``)."""
+    if key == " " and toggle_pause is not None:
+        toggle_pause()
+        return "toggle_pause"
     k = key.lower()
     if k == "m":
         toggle_mute()
@@ -137,6 +143,12 @@ def handle_hotkey(
     if k == "s" and cycle_scale is not None:
         cycle_scale()
         return "cycle_scale"
+    if k == "i" and cycle_timbre is not None:
+        cycle_timbre()
+        return "cycle_timbre"
+    if k == "f" and cycle_filter is not None:
+        cycle_filter()
+        return "cycle_filter"
     if k == "t":
         play_test()
         return "test"

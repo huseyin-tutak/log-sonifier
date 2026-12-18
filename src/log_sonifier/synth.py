@@ -22,6 +22,7 @@ DEFAULT_SAMPLE_RATE = 44100
 
 Float32Array = NDArray[np.float32]
 ScaleName = Literal["none", "chromatic", "pentatonic", "minor"]
+TimbreName = Literal["synth", "marimba", "glass", "kalimba"]
 
 # Semitone offsets within an octave (C = 0) for musical scale quantization.
 SCALE_INTERVALS: dict[str, tuple[int, ...]] = {
@@ -30,6 +31,7 @@ SCALE_INTERVALS: dict[str, tuple[int, ...]] = {
     "minor": (0, 2, 3, 5, 7, 8, 10),  # Natural minor (Aeolian)
 }
 VALID_SCALES: frozenset[str] = frozenset({"none", *SCALE_INTERVALS.keys()})
+VALID_TIMBRES: tuple[TimbreName, ...] = ("synth", "marimba", "glass", "kalimba")
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,12 +311,97 @@ def pan_mono_to_stereo(samples: Float32Array, *, pan: float = 0.0) -> Float32Arr
     return soft_limit(stereo.astype(np.float32))
 
 
+def generate_fm_bell(
+    freq_hz: float,
+    duration_ms: float,
+    *,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+) -> Float32Array:
+    """Synthesize a glassy FM bell oscillator with decaying modulation index."""
+    num_samples = _validate_signal_params(freq_hz, duration_ms, sample_rate)
+    if num_samples == 0:
+        return np.empty(0, dtype=np.float32)
+    t = np.arange(num_samples, dtype=np.float64) / sample_rate
+    tau = max(0.03, (duration_ms / 1000.0) * 0.45)
+    mod_index = 2.2 * np.exp(-t / tau)
+    modulator = np.sin(2.0 * np.pi * (freq_hz * 2.756) * t)
+    carrier = np.sin(2.0 * np.pi * freq_hz * t + mod_index * modulator)
+    shimmer = 0.22 * np.exp(-t / (tau * 0.7)) * np.sin(2.0 * np.pi * (freq_hz * 2.0) * t)
+    out = (carrier + shimmer) * 0.82
+    return soft_limit(out.astype(np.float32))
+
+
+def generate_marimba_tone(
+    freq_hz: float,
+    duration_ms: float,
+    *,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+) -> Float32Array:
+    """Synthesize a warm wooden marimba bar (fundamental + rapidly decaying 4th/10th overtones)."""
+    num_samples = _validate_signal_params(freq_hz, duration_ms, sample_rate)
+    if num_samples == 0:
+        return np.empty(0, dtype=np.float32)
+    t = np.arange(num_samples, dtype=np.float64) / sample_rate
+    dur_s = max(0.02, duration_ms / 1000.0)
+    fundamental = np.sin(2.0 * np.pi * freq_hz * t) * np.exp(-t / (dur_s * 0.85))
+    overtone_4 = 0.28 * np.sin(2.0 * np.pi * (freq_hz * 4.0) * t) * np.exp(-t / 0.028)
+    mallet_strike = 0.14 * np.sin(2.0 * np.pi * (freq_hz * 9.8) * t) * np.exp(-t / 0.006)
+    out = (fundamental + overtone_4 + mallet_strike) * 0.85
+    return soft_limit(out.astype(np.float32))
+
+
+def generate_karplus_strong(
+    freq_hz: float,
+    duration_ms: float,
+    *,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    damping: float = 0.994,
+) -> Float32Array:
+    """Synthesize an organic plucked kalimba/harp tone via vectorized Karplus-Strong synthesis."""
+    num_samples = _validate_signal_params(freq_hz, duration_ms, sample_rate)
+    if num_samples == 0:
+        return np.empty(0, dtype=np.float32)
+
+    period = max(2, int(round(sample_rate / freq_hz)))
+    # Deterministic per-frequency excitation burst so LRU caching & tests remain reproducible.
+    seed = int(round(freq_hz * 100.0)) & 0xFFFFFFFF
+    rng = np.random.default_rng(seed)
+    burst = rng.uniform(-1.0, 1.0, size=period).astype(np.float64)
+    # Soften initial pluck with a single-pass averaging low-pass filter for warm kalimba timbre.
+    ring = 0.5 * (burst + np.roll(burst, 1))
+    ring -= float(np.mean(ring))
+
+    out = np.empty(num_samples, dtype=np.float64)
+    pos = 0
+    while pos < num_samples:
+        chunk = min(period, num_samples - pos)
+        out[pos : pos + chunk] = ring[:chunk]
+        pos += chunk
+        ring = damping * 0.5 * (ring + np.roll(ring, 1))
+
+    peak = float(np.max(np.abs(out)))
+    if peak > 1e-6:
+        out = (out / peak) * 0.9
+    return soft_limit(out.astype(np.float32))
+
+
 def _generate_waveform(
     freq_hz: float,
     duration_ms: float,
     waveform: Waveform,
     sample_rate: int,
+    timbre: TimbreName = "synth",
 ) -> Float32Array:
+    if timbre == "glass":
+        return generate_fm_bell(freq_hz, duration_ms, sample_rate=sample_rate)
+    if timbre == "marimba":
+        return generate_marimba_tone(freq_hz, duration_ms, sample_rate=sample_rate)
+    if timbre == "kalimba":
+        return generate_karplus_strong(freq_hz, duration_ms, sample_rate=sample_rate)
+    if timbre != "synth":
+        raise ValueError(
+            f"Unsupported timbre {timbre!r}. Expected one of {VALID_TIMBRES}."
+        )
     if waveform == "sine":
         return generate_sine_wave(freq_hz, duration_ms, sample_rate=sample_rate)
     if waveform == "triangle":
@@ -334,12 +421,13 @@ def synthesize_tone(
     adsr: ADSR | None = None,
     gain: float = 0.3,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
+    timbre: TimbreName = "synth",
 ) -> Float32Array:
     """Synthesize a single ADSR-enveloped tone guaranteed to remain in ``[-1.0, 1.0]``."""
     if gain < 0:
         raise ValueError(f"gain must be non-negative, got {gain}")
 
-    raw = _generate_waveform(freq_hz, duration_ms, waveform, sample_rate)
+    raw = _generate_waveform(freq_hz, duration_ms, waveform, sample_rate, timbre=timbre)
     if raw.size == 0 or gain == 0.0:
         return np.zeros(raw.size, dtype=np.float32)
 
@@ -356,6 +444,7 @@ def synthesize_chord(
     adsr: ADSR | None = None,
     gain: float = 0.35,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
+    timbre: TimbreName = "synth",
 ) -> Float32Array:
     """Synthesize a multi-voice chord normalized so voice summation never clips."""
     if not frequencies_hz:
@@ -372,7 +461,7 @@ def synthesize_chord(
 
     acc = np.zeros(num_samples, dtype=np.float64)
     for freq in frequencies_hz:
-        voice = _generate_waveform(freq, duration_ms, waveform, sample_rate)
+        voice = _generate_waveform(freq, duration_ms, waveform, sample_rate, timbre=timbre)
         acc += voice.astype(np.float64)
 
     acc /= len(frequencies_hz)
@@ -390,6 +479,7 @@ def synthesize_arpeggio(
     adsr: ADSR | None = None,
     gain: float = 0.35,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
+    timbre: TimbreName = "synth",
 ) -> Float32Array:
     """Synthesize a staggered multi-note melodic arpeggio motif strictly in ``[-1.0, 1.0]``."""
     if not frequencies_hz:
@@ -419,6 +509,7 @@ def synthesize_arpeggio(
             adsr=adsr,
             gain=per_note_gain,
             sample_rate=sample_rate,
+            timbre=timbre,
         )
         start = idx * step_samples
         acc[start : start + note.size] += note.astype(np.float64)
@@ -437,6 +528,7 @@ def _synthesize_cached(
     adsr: ADSR,
     reverb: float,
     arpeggio_step_ms: float,
+    timbre: TimbreName,
 ) -> Float32Array:
     if len(freqs) == 1:
         mono = synthesize_tone(
@@ -446,6 +538,7 @@ def _synthesize_cached(
             adsr=adsr,
             gain=effective_gain,
             sample_rate=sample_rate,
+            timbre=timbre,
         )
     elif arpeggio_step_ms > 0.0:
         mono = synthesize_arpeggio(
@@ -456,6 +549,7 @@ def _synthesize_cached(
             adsr=adsr,
             gain=effective_gain,
             sample_rate=sample_rate,
+            timbre=timbre,
         )
     else:
         mono = synthesize_chord(
@@ -465,6 +559,7 @@ def _synthesize_cached(
             adsr=adsr,
             gain=effective_gain,
             sample_rate=sample_rate,
+            timbre=timbre,
         )
 
     if reverb > 0.0 and effective_gain > 0.0:
@@ -493,6 +588,7 @@ def synthesize_event(
     adsr: ADSR | None = None,
     scale: ScaleName = "none",
     reverb: float = 0.0,
+    timbre: TimbreName = "synth",
 ) -> Float32Array:
     """Synthesize a :class:`~log_sonifier.rules.SoundEvent` into a mono ``float32`` buffer."""
     if master_volume < 0:
@@ -521,4 +617,5 @@ def synthesize_event(
         envelope_cfg,
         round(reverb, 3),
         round(event.arpeggio_step_ms, 2),
+        timbre,
     )

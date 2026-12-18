@@ -18,8 +18,10 @@ from numpy.typing import NDArray
 from log_sonifier.rules import PRIORITY_ERROR, PRIORITY_WARN, SoundEvent
 from log_sonifier.synth import (
     DEFAULT_SAMPLE_RATE,
+    VALID_TIMBRES,
     Float32Array,
     ScaleName,
+    TimbreName,
     pan_mono_to_stereo,
     soft_limit,
     synthesize_event,
@@ -169,8 +171,16 @@ class AudioMixer:
         self.duck_level = min(1.0, max(0.05, float(duck_level)))
         self.drone = drone
         self._duck_gain: float = 1.0
+        self._vu_left: float = 0.0
+        self._vu_right: float = 0.0
         self._voices: list[_ActiveVoice] = []
         self._lock = threading.Lock()
+
+    @property
+    def vu_levels(self) -> tuple[float, float]:
+        """Return smoothed ``(left, right)`` output RMS levels in ``[0.0, 1.0]``."""
+        with self._lock:
+            return (self._vu_left, self._vu_right)
 
     @property
     def active_voice_count(self) -> int:
@@ -267,7 +277,17 @@ class AudioMixer:
                 low_mix *= env
 
         mix = low_mix + high_mix
-        return soft_limit(mix.astype(np.float32))
+        limited = soft_limit(mix.astype(np.float32))
+        if limited.size > 0:
+            if self.channels == 2:
+                rms_l = float(np.sqrt(np.mean(limited[:, 0] ** 2)))
+                rms_r = float(np.sqrt(np.mean(limited[:, 1] ** 2)))
+            else:
+                rms_l = rms_r = float(np.sqrt(np.mean(limited**2)))
+            with self._lock:
+                self._vu_left = min(1.0, max(rms_l * 2.4, self._vu_left * 0.72))
+                self._vu_right = min(1.0, max(rms_r * 2.4, self._vu_right * 0.72))
+        return limited
 
     def clear(self) -> None:
         with self._lock:
@@ -457,6 +477,7 @@ class AudioPlayer:
         max_voices: int = 16,
         device: int | str | None = None,
         scale: ScaleName = "none",
+        timbre: TimbreName = "synth",
         reverb: float = 0.2,
         drone: bool = False,
         drone_gain: float = 0.06,
@@ -492,6 +513,9 @@ class AudioPlayer:
         self.blocksize = blocksize
         self.device = device
         self.scale: ScaleName = scale
+        if timbre not in VALID_TIMBRES:
+            raise ValueError(f"timbre must be one of {VALID_TIMBRES}, got {timbre!r}")
+        self.timbre: TimbreName = timbre
         self.reverb = float(reverb)
         self._drone_gain = float(drone_gain)
         self.idle_alert_s = idle_alert_s
@@ -564,6 +588,19 @@ class AudioPlayer:
             nxt = order[(idx + 1) % len(order)]
             self.scale = nxt
             return nxt
+
+    def cycle_timbre(self) -> TimbreName:
+        """Cycle the procedural instrument timbre at runtime and return the new timbre."""
+        with self._state_lock:
+            idx = VALID_TIMBRES.index(self.timbre) if self.timbre in VALID_TIMBRES else 0
+            nxt = VALID_TIMBRES[(idx + 1) % len(VALID_TIMBRES)]
+            self.timbre = nxt
+            return nxt
+
+    @property
+    def vu_levels(self) -> tuple[float, float]:
+        """Return live smoothed ``(left, right)`` stereo VU meter levels in ``[0.0, 1.0]``."""
+        return self.mixer.vu_levels
 
     def toggle_drone(self) -> bool:
         """Toggle the ambient background drone pad on or off at runtime."""
@@ -708,13 +745,16 @@ class AudioPlayer:
     def _emit_synthesized(self, offset_s: float, event: SoundEvent) -> None:
         with self._state_lock:
             eff_volume = 0.0 if self._muted else self._volume
+            active_scale = self.scale
+            active_timbre = self.timbre
 
         samples = synthesize_event(
             event,
             master_volume=eff_volume,
             sample_rate=self.sample_rate,
-            scale=self.scale,
+            scale=active_scale,
             reverb=self.reverb,
+            timbre=active_timbre,
         )
         self.synthesized_events += 1
         if self.audio_available and eff_volume > 0.0:

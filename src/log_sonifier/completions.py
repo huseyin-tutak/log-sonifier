@@ -17,6 +17,8 @@ _CLI_FLAGS: tuple[str, ...] = (
     "--volume",
     "--rate-limit",
     "--scale",
+    "--timbre",
+    "--recovery-quiet",
     "--reverb",
     "--drone",
     "--no-ducking",
@@ -58,6 +60,8 @@ _CLI_FLAGS: tuple[str, ...] = (
     "--version",
     "--help",
     "run",
+    "docker",
+    "k8s",
     "init",
     "check",
 )

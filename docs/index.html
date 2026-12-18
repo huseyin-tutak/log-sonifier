@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>log-sonifier — Live Interactive Browser Playground</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: radial-gradient(circle at top, #0f172a 0%, #070b12 65%);
+    color: #e2e8f0; min-height: 100vh; padding: 24px 16px 40px;
+  }
+  .wrap { max-width: 1020px; margin: 0 auto; }
+  header {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 12px; margin-bottom: 18px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .pill {
+    background: #38bdf8; color: #020617; font-weight: 800; padding: 4px 10px;
+    border-radius: 6px; font-size: 14px;
+  }
+  h1 { font-size: 16px; margin: 0; color: #cbd5e1; font-weight: 600; }
+  .links a {
+    color: #38bdf8; text-decoration: none; font-size: 12px; border: 1px solid #1e293b;
+    padding: 6px 10px; border-radius: 6px; background: #0f172a;
+  }
+  .links a:hover { border-color: #38bdf8; }
+  .panel {
+    background: rgba(15, 23, 42, 0.85); border: 1px solid #1e293b;
+    border-radius: 10px; padding: 14px; margin-bottom: 14px;
+  }
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  }
+  button, select {
+    background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px;
+    padding: 8px 12px; font: inherit; font-size: 12px; cursor: pointer;
+  }
+  button.primary { background: #0284c7; border-color: #0284c7; color: #fff; font-weight: 700; }
+  button.active { background: #16a34a; border-color: #16a34a; color: #fff; font-weight: 700; }
+  button.danger { background: #7f1d1d; border-color: #991b1b; color: #fecaca; }
+  button.warn { background: #713f12; border-color: #854d0e; color: #fef08a; }
+  button.purple { background: #4c1d95; border-color: #6d28d9; color: #e9d5ff; }
+  button.ok { background: #14532d; border-color: #166534; color: #bbf7d0; }
+  .vol {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #94a3b8;
+    padding: 4px 10px; background: #0b1120; border: 1px solid #1e293b; border-radius: 6px;
+  }
+  input[type=range] { width: 90px; accent-color: #38bdf8; }
+  .grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+    gap: 10px; margin-bottom: 14px;
+  }
+  .card {
+    background: #0b1120; border: 1px solid #1e293b; border-radius: 8px; padding: 10px 12px;
+  }
+  .k { font-size: 10.5px; color: #94a3b8; text-transform: uppercase; letter-spacing: .04em; }
+  .v { font-size: 20px; font-weight: 700; margin-top: 4px; }
+  .c-err { color: #f87171; } .c-warn { color: #facc15; }
+  .c-anom { color: #c084fc; } .c-ok { color: #4ade80; }
+  canvas {
+    width: 100%; height: 190px; display: block; background: #05080f;
+    border: 1px solid #1e293b; border-radius: 8px;
+  }
+  .pan-bar {
+    display: flex; align-items: center; gap: 10px; margin-top: 10px; font-size: 11px; color: #94a3b8;
+  }
+  .pan-track {
+    flex: 1; height: 8px; background: #0b1120; border: 1px solid #1e293b;
+    border-radius: 999px; position: relative;
+  }
+  #panDot {
+    width: 12px; height: 12px; border-radius: 50%; background: #38bdf8;
+    position: absolute; top: -3px; left: 50%; transform: translateX(-50%);
+    transition: left 90ms ease-out;
+  }
+  #feed {
+    height: 230px; overflow-y: auto; background: #05080f; border: 1px solid #1e293b;
+    border-radius: 8px; padding: 10px; font-size: 12px; margin-top: 12px;
+  }
+  .row { padding: 3px 0; border-bottom: 1px solid #0f172a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row.error, .row.incident { color: #f87171; }
+  .row.warn { color: #facc15; }
+  .row.anomaly { color: #c084fc; }
+  .row.recovery, .row.success { color: #4ade80; }
+  .install {
+    font-size: 12px; color: #94a3b8; display: flex; flex-wrap: wrap;
+    justify-content: space-between; align-items: center; gap: 8px;
+  }
+  code { background: #05080f; color: #38bdf8; padding: 4px 8px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <span class="pill">log-sonifier</span>
+      <h1>Live Procedural Ambient Log Audio Playground (Zero Install)</h1>
+    </div>
+    <div class="links">
+      <a href="https://github.com/huseyin-tutak/log-sonifier" target="_blank" rel="noopener">GitHub Repo</a>
+      <a href="https://github.com/huseyin-tutak/log-sonifier/releases" target="_blank" rel="noopener">Releases</a>
+    </div>
+  </header>
+
+  <div class="panel">
+    <div class="toolbar">
+      <button id="runBtn" class="primary">Start Live Stream</button>
+      <select id="profileSel" title="Acoustic Profile">
+        <option value="pentatonic">Profile: pentatonic</option>
+        <option value="ambient">Profile: ambient</option>
+        <option value="k8s">Profile: k8s</option>
+        <option value="database">Profile: database</option>
+        <option value="retro">Profile: retro</option>
+      </select>
+      <select id="timbreSel" title="Procedural Instrument Timbre">
+        <option value="kalimba">Timbre: kalimba</option>
+        <option value="marimba">Timbre: marimba</option>
+        <option value="glass">Timbre: glass (FM bell)</option>
+        <option value="synth">Timbre: synth</option>
+      </select>
+      <button id="droneBtn">Drone: Off</button>
+      <button id="viewBtn">View: Scope</button>
+      <label class="vol">Vol <input id="volSlider" type="range" min="0" max="150" value="65" /><span id="volVal">65%</span></label>
+    </div>
+    <div class="toolbar" style="margin-top:10px;">
+      <button id="burstBtn" class="warn">Trigger Traffic Burst</button>
+      <button id="stormBtn" class="danger">Trigger Error Storm (Incident)</button>
+      <button id="anomBtn" class="purple">Trigger Z-Score Anomaly</button>
+      <button id="recovBtn" class="ok">Play Recovery Melody</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="k">Lines</div><div class="v" id="sLines">0</div></div>
+    <div class="card"><div class="k">Warnings</div><div class="v c-warn" id="sWarn">0</div></div>
+    <div class="card"><div class="k">Errors</div><div class="v c-err" id="sErr">0</div></div>
+    <div class="card"><div class="k">Anomalies</div><div class="v c-anom" id="sAnom">0</div></div>
+    <div class="card"><div class="k">Last Pitch</div><div class="v c-ok" id="sPitch">—</div></div>
+  </div>
+
+  <div class="panel">
+    <canvas id="vis" width="960" height="190"></canvas>
+    <div class="pan-bar">
+      <span>LEFT</span>
+      <div class="pan-track"><div id="panDot"></div></div>
+      <span>RIGHT</span>
+    </div>
+    <div id="feed"></div>
+  </div>
+
+  <div class="panel install">
+    <span>Run locally with full-screen TUI, OSC, Prometheus &amp; WAV recording:</span>
+    <code>pipx install git+https://github.com/huseyin-tutak/log-sonifier.git</code>
+  </div>
+</div>
+
+<script>
+const PENTATONIC = [261.63, 293.66, 329.63, 392.0, 440.0, 523.25, 587.33, 659.25, 783.99];
+let ctx = null, master = null, analyser = null, drone = null;
+let running = false, timer = null, droneOn = false, viewMode = "scope";
+const stats = { lines: 0, warn: 0, err: 0, anom: 0 };
+
+const $ = (id) => document.getElementById(id);
+const canvas = $("vis"), g = canvas.getContext("2d");
+
+function ensureAudio() {
+  if (!ctx) {
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    master = ctx.createGain();
+    master.gain.value = Number($("volSlider").value) / 100;
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    master.connect(analyser);
+    analyser.connect(ctx.destination);
+    draw();
+  }
+  if (ctx.state === "suspended") ctx.resume();
+}
+
+function startDrone() {
+  if (!ctx || drone) return;
+  const freqs = [65.41, 98.0, 164.81, 92.5, 155.56];
+  const root = ctx.createGain();
+  root.gain.value = 0.05;
+  root.connect(master);
+  const oscs = [], gains = [];
+  freqs.forEach((f, i) => {
+    const o = ctx.createOscillator(), gn = ctx.createGain();
+    o.type = "sine"; o.frequency.value = f;
+    gn.gain.value = i === 0 ? 0.5 : (i < 3 ? 0.32 : 0.0);
+    o.connect(gn); gn.connect(root); o.start();
+    oscs.push(o); gains.push(gn);
+  });
+  drone = { oscs, gains, root };
+}
+
+function stopDrone() {
+  if (!drone) return;
+  drone.oscs.forEach(o => { try { o.stop(); } catch (_) {} });
+  drone.root.disconnect();
+  drone = null;
+}
+
+function setDroneTension(ratio) {
+  if (!drone || !ctx) return;
+  const t = Math.min(1, Math.max(0, ratio / 0.15));
+  const now = ctx.currentTime;
+  drone.gains[1].gain.setTargetAtTime(0.45 * (1 - t), now, 0.25);
+  drone.gains[2].gain.setTargetAtTime(0.25 * (1 - t), now, 0.25);
+  drone.gains[3].gain.setTargetAtTime(0.45 * t, now, 0.25);
+  drone.gains[4].gain.setTargetAtTime(0.30 * t, now, 0.25);
+}
+
+function playNote(freq, dur, gainVal, pan, timbre, delaySec = 0) {
+  ensureAudio();
+  const t0 = ctx.currentTime + 0.005 + delaySec;
+  const panner = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+  if (panner) { panner.pan.value = pan; panner.connect(master); }
+  const out = panner || master;
+
+  const env = ctx.createGain();
+  env.gain.setValueAtTime(0.0001, t0);
+  env.gain.linearRampToValueAtTime(Math.min(0.55, gainVal), t0 + 0.008);
+  env.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  env.connect(out);
+
+  if (timbre === "glass") {
+    const car = ctx.createOscillator(), mod = ctx.createOscillator(), modG = ctx.createGain();
+    car.type = "sine"; car.frequency.value = freq;
+    mod.type = "sine"; mod.frequency.value = freq * 2.756;
+    modG.gain.setValueAtTime(freq * 1.4, t0);
+    modG.gain.exponentialRampToValueAtTime(1, t0 + dur * 0.7);
+    mod.connect(modG); modG.connect(car.frequency);
+    car.connect(env);
+    car.start(t0); mod.start(t0);
+    car.stop(t0 + dur + 0.02); mod.stop(t0 + dur + 0.02);
+    return;
+  }
+
+  const osc = ctx.createOscillator();
+  osc.frequency.value = freq;
+  osc.type = timbre === "marimba" ? "sine" : (timbre === "kalimba" ? "triangle" : ($("profileSel").value === "retro" ? "square" : "sine"));
+  osc.connect(env);
+  osc.start(t0); osc.stop(t0 + dur + 0.02);
+
+  if (timbre === "marimba" || timbre === "kalimba") {
+    const ov = ctx.createOscillator(), ovG = ctx.createGain();
+    ov.type = "sine";
+    ov.frequency.value = freq * (timbre === "marimba" ? 4.0 : 2.0);
+    ovG.gain.setValueAtTime(gainVal * 0.3, t0);
+    ovG.gain.exponentialRampToValueAtTime(0.0001, t0 + Math.min(dur, 0.055));
+    ov.connect(ovG); ovG.connect(out);
+    ov.start(t0); ov.stop(t0 + 0.07);
+  }
+}
+
+function emitEvent(kind, freqs, dur, gainVal, pan, line, arpStep = 0) {
+  const timbre = $("timbreSel").value;
+  freqs.forEach((f, idx) => playNote(f, dur, gainVal / Math.sqrt(freqs.length), pan, timbre, idx * arpStep));
+  stats.lines++;
+  if (kind === "warn") stats.warn++;
+  if (kind === "error" || kind === "incident") stats.err++;
+  if (kind === "anomaly") stats.anom++;
+  $("sLines").textContent = stats.lines;
+  $("sWarn").textContent = stats.warn;
+  $("sErr").textContent = stats.err;
+  $("sAnom").textContent = stats.anom;
+  $("sPitch").textContent = freqs[0].toFixed(0) + " Hz";
+  $("panDot").style.left = (((pan + 1) / 2) * 100).toFixed(1) + "%";
+  setDroneTension(stats.err / Math.max(1, stats.lines));
+
+  const row = document.createElement("div");
+  row.className = "row " + kind;
+  const ts = new Date().toISOString().slice(11, 23) + "Z";
+  row.textContent = `${ts} [${kind.toUpperCase().padEnd(8)}] [${freqs[0].toFixed(0).padStart(4)}Hz] ${line}`;
+  const feed = $("feed");
+  feed.prepend(row);
+  while (feed.children.length > 70) feed.removeChild(feed.lastChild);
+}
+
+const SAMPLES = {
+  normal: [
+    "INFO GET /api/v1/health 200 OK latency=6ms",
+    "INFO POST /api/v1/sessions 201 Created latency=24ms",
+    "INFO GET /api/v1/orders 200 OK latency=92ms",
+    "INFO cache hit key=user:4281 latency=4ms",
+    "INFO worker-3 processed job_id=94821 in 18ms",
+  ],
+  warn: [
+    "WARN slow query detected duration=480ms table=events",
+    "WARN elevated upstream latency=720ms service=billing",
+    "WARN connection pool utilization at 86%",
+    "WARN Readiness Probe failed for pod/api-2",
+  ],
+  error: [
+    "ERROR database connection refused host=pg-primary:5432",
+    "ERROR OOMKilled container=checkout-worker exit_code=137",
+    "ERROR DEADLOCK detected while updating orders",
+    "TimeoutException upstream payment-service did not respond",
+  ],
+};
+
+function tickLog() {
+  const r = Math.random();
+  const pan = (Math.random() * 1.4 - 0.7);
+  if (r < 0.08) {
+    const msg = SAMPLES.error[Math.floor(Math.random() * SAMPLES.error.length)];
+    emitEvent("error", [146.83, 220.0, 261.63], 0.28, 0.42, 0.0, msg);
+  } else if (r < 0.24) {
+    const msg = SAMPLES.warn[Math.floor(Math.random() * SAMPLES.warn.length)];
+    emitEvent("warn", [293.66, 392.0], 0.16, 0.26, 0.3, msg);
+  } else {
+    const msg = SAMPLES.normal[Math.floor(Math.random() * SAMPLES.normal.length)];
+    const f = PENTATONIC[Math.floor(Math.random() * PENTATONIC.length)];
+    emitEvent("normal", [f], 0.085, 0.16, pan, msg);
+  }
+}
+
+$("runBtn").onclick = () => {
+  ensureAudio();
+  running = !running;
+  $("runBtn").textContent = running ? "Stop Live Stream" : "Start Live Stream";
+  $("runBtn").className = running ? "active" : "primary";
+  if (running) { tickLog(); timer = setInterval(tickLog, 260); }
+  else { clearInterval(timer); timer = null; }
+};
+
+$("droneBtn").onclick = () => {
+  ensureAudio();
+  droneOn = !droneOn;
+  if (droneOn) startDrone(); else stopDrone();
+  $("droneBtn").textContent = droneOn ? "Drone: On" : "Drone: Off";
+  $("droneBtn").classList.toggle("active", droneOn);
+};
+
+$("viewBtn").onclick = () => {
+  viewMode = viewMode === "scope" ? "spectrum" : "scope";
+  $("viewBtn").textContent = viewMode === "scope" ? "View: Scope" : "View: FFT";
+};
+
+$("volSlider").oninput = () => {
+  $("volVal").textContent = $("volSlider").value + "%";
+  if (master && ctx) master.gain.setTargetAtTime(Number($("volSlider").value) / 100, ctx.currentTime, 0.02);
+};
+
+$("burstBtn").onclick = () => {
+  ensureAudio();
+  for (let i = 0; i < 10; i++) setTimeout(tickLog, i * 65);
+};
+$("stormBtn").onclick = () => {
+  emitEvent("incident", [164.81, 130.81, 110.0], 0.30, 0.50, 0.0, "INCIDENT error storm escalated (5+ errors / 2s)", 0.055);
+};
+$("anomBtn").onclick = () => {
+  emitEvent("anomaly", [659.25, 783.99, 987.77], 0.18, 0.35, 0.0, "ANOMALY latency spike 1840ms (z=4.3 > 3.0)", 0.045);
+};
+$("recovBtn").onclick = () => {
+  emitEvent("recovery", [261.63, 392.0, 493.88, 587.33], 0.24, 0.36, 0.0, "RECOVERY system returned to healthy flow", 0.06);
+};
+
+function draw() {
+  requestAnimationFrame(draw);
+  g.fillStyle = "#05080f"; g.fillRect(0, 0, canvas.width, canvas.height);
+  if (!analyser) return;
+  if (viewMode === "spectrum") {
+    const bins = new Uint8Array(analyser.frequencyBinCount);
+    analyser.getByteFrequencyData(bins);
+    const bars = 64, step = Math.max(1, Math.floor(bins.length / bars)), w = canvas.width / bars;
+    for (let i = 0; i < bars; i++) {
+      const v = bins[i * step] / 255, h = v * (canvas.height - 10);
+      g.fillStyle = v > 0.7 ? "#f87171" : (v > 0.4 ? "#c084fc" : "#38bdf8");
+      g.fillRect(i * w + 1, canvas.height - h, Math.max(2, w - 2), h);
+    }
+    return;
+  }
+  const buf = new Uint8Array(analyser.fftSize);
+  analyser.getByteTimeDomainData(buf);
+  g.strokeStyle = "#38bdf8"; g.lineWidth = 2; g.beginPath();
+  const slice = canvas.width / buf.length;
+  for (let i = 0; i < buf.length; i++) {
+    const y = (buf[i] / 128.0) * (canvas.height / 2);
+    if (i === 0) g.moveTo(0, y); else g.lineTo(i * slice, y);
+  }
+  g.stroke();
+}
+</script>
+</body>
+</html>

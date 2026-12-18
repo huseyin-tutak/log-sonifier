@@ -1,11 +1,12 @@
 # `log-sonifier`
 
 [![CI](https://github.com/huseyin-tutak/log-sonifier/actions/workflows/ci.yml/badge.svg)](https://github.com/huseyin-tutak/log-sonifier/actions/workflows/ci.yml)
+[![Live Demo](https://img.shields.io/badge/demo-Try%20in%20Browser-38bdf8.svg)](https://huseyin-tutak.github.io/log-sonifier/)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Typed: PEP 561](https://img.shields.io/badge/typing-typed-brightgreen.svg)](src/log_sonifier/py.typed)
 
-Real-time procedural ambient audio monitor for streaming terminal logs, multi-service files, network Syslog sockets, and remote SSH servers.
+Real-time procedural ambient audio monitor for streaming terminal logs, multi-service files, network Syslog sockets, Docker/Kubernetes streams, and remote SSH servers. **[Try the zero-install live Web Audio demo in your browser →](https://huseyin-tutak.github.io/log-sonifier/)**
 
 ![log-sonifier live acoustic console and procedural DSP waveforms](docs/assets/demo.svg)
 
@@ -59,8 +60,12 @@ Package manager templates are also included under [`packaging/scoop/`](packaging
 ## Quick Start
 
 ```bash
-# Full-screen interactive TUI acoustic mixer & live log console (press m/+/-/d/p/s/n/t live!)
-log-sonifier --profile pentatonic --drone --tui run -- python -u scripts/fake_logs.py
+# Full-screen interactive TUI acoustic studio (live VU meters, kalimba timbre, filter/pause, hold at end)
+log-sonifier --profile pentatonic --timbre kalimba --drone --tui --hold run -- python -u scripts/fake_logs.py
+
+# Direct Docker & Kubernetes one-command shortcuts
+log-sonifier --timbre marimba --tui docker my-api-container
+log-sonifier --tui k8s pod/checkout-api-0 -n production
 
 # Command-wrapper mode (real-time streaming on Windows/macOS/Linux; preserves exit code)
 log-sonifier --profile pentatonic --drone --hud --highlight --keys --summary run -- python -u scripts/fake_logs.py
@@ -117,6 +122,7 @@ log-sonifier --profile pentatonic --test-sounds
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `run -- <cmd...>` | — | Wrap a command directly, streaming stdout/stderr in real time, preserving exit code, and playing an exit-code fanfare (`--no-exit-chime` to disable) |
+| `docker <target...>` / `k8s <pod...>` | — | One-command shortcuts wrapping `docker logs -f` and `kubectl logs -f` (auto-selects `k8s` profile) |
 | `init` | — | Interactive wizard to generate `./log-sonifier.toml` |
 | `check FILE` | — | Validate TOML syntax, regex rules, and numeric bounds (returns exit code `0` or `2`) |
 | `-f`, `--follow FILE` | `[]` | Follow one or more files in real time (`tail -f` with rotation, UTF-16 BOM detection, and stereo panning; add `--from-start`, `--prefix-source`) |
@@ -130,6 +136,8 @@ log-sonifier --profile pentatonic --test-sounds
 | `--explain` | `False` | Print per-line rule matching, suppression, and throttle diagnostics to `stderr` |
 | `--ignore REGEX` | `[]` | Silence lines matching regex (repeatable) |
 | `--scale NAME` | auto | Musical quantization (`none`, `pentatonic`, `minor`, `chromatic`) |
+| `--timbre NAME` | `synth` | Procedural acoustic instrument (`synth`, `marimba`, `glass` FM bell, `kalimba` Karplus-Strong) |
+| `--recovery-quiet SEC` | `10.0` | Play a peaceful ascending recovery chord after an incident remains error-free for `SEC` seconds (`0` to disable) |
 | `--reverb FLOAT` | `0.2` | Ambient multi-tap reverb wet amount (`0.0`–`1.0`) |
 | `--drone` | `False` | Subtle health-reactive ambient background drone pad |
 | `--no-ducking` | `False` | Disable sidechain ducking during `ERROR`/`incident` alerts |
@@ -139,8 +147,8 @@ log-sonifier --profile pentatonic --test-sounds
 | `--webhook URL` / `--notify` | `None` | Rate-limited Slack/Discord JSON webhooks and desktop alerts on incidents/anomalies/stalls |
 | `--report FILE` | `None` | Export session telemetry report (`.json` or `.md`) with `p50`/`p95`/`p99` latency, top error/warn signatures, and error density sparkline |
 | `--record PATH` | `None` | Stream 16-bit PCM WAV directly to disk (O(1) RAM) |
-| `--tui` | `False` | Full-screen interactive Rich acoustic mixer & live log console on `stderr` (preserves piped `stdout`) |
-| `--hud` / `--highlight` / `--keys` | `False` | Pinned sparkline HUD on `stderr`, ANSI log colorization, live hotkeys (`m`, `+`, `-`, `n`, `d`, `p`, `s`, `t`) |
+| `--tui` / `--hold` | `False` | Full-screen Rich acoustic mixer (live stereo VU meters, `f` filter, `Space` pause, `i` timbre) with optional post-run hold |
+| `--hud` / `--highlight` / `--keys` | `False` | Pinned sparkline HUD on `stderr`, ANSI log colorization, live hotkeys (`m`, `+`, `-`, `d`, `i`, `p`, `s`, `f`, `Space`, `n`, `t`) |
 | `--completions SHELL` | `None` | Print tab-completion script for `bash`, `zsh`, `fish`, or `powershell` |
 | `--test-sounds` / `--list-devices` | `False` | Audition active profile cues / list output audio devices |
 
@@ -159,6 +167,8 @@ log-sonifier --completions powershell | Out-String | Invoke-Expression
 
 ## Integrations & Examples
 
+- Live zero-install browser playground (GitHub Pages): [`docs/index.html`](docs/index.html)
+- Sidecar container build: [`Dockerfile`](Dockerfile) (`docker build -t log-sonifier . && docker run -p 8765:8765 -p 5514:5514/udp log-sonifier`)
 - Docker Compose multi-service stack: [`examples/docker-compose.yml`](examples/docker-compose.yml)
 - VS Code tasks template: [`examples/vscode-tasks.json`](examples/vscode-tasks.json)
 - Deterministic WAV / MP4 showcase generator: [`scripts/make_demo.py`](scripts/make_demo.py)

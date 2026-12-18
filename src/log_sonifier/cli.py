@@ -40,7 +40,12 @@ from log_sonifier.rules import (
     discover_config_path,
     load_rules_from_toml,
 )
-from log_sonifier.synth import DEFAULT_SAMPLE_RATE, VALID_SCALES, ScaleName
+from log_sonifier.synth import (
+    DEFAULT_SAMPLE_RATE,
+    VALID_SCALES,
+    VALID_TIMBRES,
+    ScaleName,
+)
 from log_sonifier.throttle import EventThrottler, normalize_message_signature
 from log_sonifier.tui import TuiConsole
 from log_sonifier.web import WebBridgeServer
@@ -115,6 +120,19 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(VALID_SCALES),
         default=None,
         help="Musical scale quantization for tone pitches (default: auto per profile).",
+    )
+    parser.add_argument(
+        "--timbre",
+        choices=VALID_TIMBRES,
+        default="synth",
+        help="Procedural instrument timbre: synth, marimba, glass (FM bell), or kalimba.",
+    )
+    parser.add_argument(
+        "--recovery-quiet",
+        type=float,
+        default=10.0,
+        metavar="SECONDS",
+        help="Error-free seconds after an incident before playing recovery chord (0=off).",
     )
     parser.add_argument(
         "--reverb",
@@ -436,9 +454,9 @@ def _build_exit_chime(exit_code: int) -> SoundEvent:
 
 
 def _split_run_command(argv: Sequence[str]) -> tuple[list[str], list[str] | None]:
-    """Split ``log-sonifier [flags] run [--] <cmd...>`` into CLI flags and wrapped command."""
+    """Split ``run [--] <cmd...>``, ``docker <target...>``, or ``k8s <pod...>`` shortcuts."""
     args = list(argv)
-    if "run" not in args:
+    if not any(tok in ("run", "docker", "k8s") for tok in args):
         return args, None
 
     options_with_value = {
@@ -448,6 +466,8 @@ def _split_run_command(argv: Sequence[str]) -> tuple[list[str], list[str] | None
         "--volume",
         "--rate-limit",
         "--scale",
+        "--timbre",
+        "--recovery-quiet",
         "--reverb",
         "--device",
         "--anomaly-z",
@@ -478,6 +498,20 @@ def _split_run_command(argv: Sequence[str]) -> tuple[list[str], list[str] | None
             if cmd and cmd[0] == "--":
                 cmd = cmd[1:]
             return cli_args, cmd
+        if tok == "docker":
+            cli_args = args[:i]
+            target = args[i + 1 :]
+            if not target:
+                return cli_args, []
+            return cli_args, ["docker", "logs", "-f", *target]
+        if tok == "k8s":
+            cli_args = args[:i]
+            target = args[i + 1 :]
+            if not target:
+                return cli_args, []
+            if "--profile" not in cli_args and "--rules" not in cli_args:
+                cli_args = [*cli_args, "--profile", "k8s"]
+            return cli_args, ["kubectl", "logs", "-f", *target]
         i += 1
     return args, None
 
@@ -499,6 +533,8 @@ def _render_summary(
     )
     if stats.incident_emitted > 0:
         summary += f" incidents={stats.incident_emitted}"
+    if stats.recovery_emitted > 0:
+        summary += f" recoveries={stats.recovery_emitted}"
     if anomalies > 0:
         summary += f" anomalies={anomalies}"
     if recorded_path is not None:
@@ -877,6 +913,7 @@ class _StreamProcessor:
                 profile=self._matcher.profile_name,
                 audio_mode=mode_label,
                 scale=self._player.scale,
+                timbre=self._player.timbre,
                 volume=self._player.volume,
                 muted=self._player.muted,
                 drone_on=self._player.drone is not None,
@@ -887,6 +924,7 @@ class _StreamProcessor:
                 rate_lps=self._throttler.current_rate_lps,
                 stats=self._throttler.stats,
                 played_events=self._player.synthesized_events,
+                vu_levels=self._player.vu_levels,
                 anomalies=(
                     self._anomaly.anomalies_detected if self._anomaly is not None else 0
                 ),
@@ -1315,6 +1353,7 @@ def main(
 
         throttler = EventThrottler(
             max_events_per_sec=args.rate_limit,
+            recovery_quiet_s=args.recovery_quiet,
             tempo_boost=not args.no_tempo_boost,
         )
         anomaly_detector = (
@@ -1355,6 +1394,7 @@ def main(
             channels=1 if args.mono else 2,
             device=_parse_device_arg(args.device),
             scale=scale,
+            timbre=args.timbre,
             reverb=args.reverb,
             drone=args.drone,
             ducking=not args.no_ducking,
@@ -1398,6 +1438,7 @@ def main(
             profile=profile_label,
             audio_mode=_audio_mode_label(player, web_bridge, osc_sender),
             scale=player.scale,
+            timbre=player.timbre,
             volume=player.volume,
             drone_on=player.drone is not None,
             normal_muted=matcher.mute_normal,
@@ -1455,6 +1496,9 @@ def main(
                 toggle_drone=player.toggle_drone,
                 cycle_profile=matcher.cycle_profile,
                 cycle_scale=player.cycle_scale,
+                cycle_timbre=player.cycle_timbre,
+                cycle_filter=tui.cycle_filter if tui is not None else None,
+                toggle_pause=tui.toggle_pause if tui is not None else None,
                 err_stream=err_stream,
             )
             if action is not None:

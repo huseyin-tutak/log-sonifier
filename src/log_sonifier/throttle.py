@@ -12,6 +12,7 @@ from log_sonifier.rules import (
     PRIORITY_ERROR,
     PRIORITY_INCIDENT,
     PRIORITY_NORMAL,
+    PRIORITY_SUCCESS,
     SoundEvent,
 )
 
@@ -52,6 +53,7 @@ class ThrottleStats:
     warn_emitted: int = 0
     unique_errors: int = 0
     deduped_errors: int = 0
+    recovery_emitted: int = 0
 
 
 class EventThrottler:
@@ -74,6 +76,7 @@ class EventThrottler:
         error_escalation_threshold: int = 5,
         error_escalation_window_s: float = 2.0,
         error_dedup_window_s: float = 1.5,
+        recovery_quiet_s: float = 10.0,
         tempo_boost: bool = True,
         rate_window_s: float = 1.0,
         history_window_s: float = 16.0,
@@ -103,6 +106,10 @@ class EventThrottler:
             raise ValueError(
                 f"error_dedup_window_s must be non-negative, got {error_dedup_window_s}"
             )
+        if recovery_quiet_s < 0:
+            raise ValueError(
+                f"recovery_quiet_s must be non-negative, got {recovery_quiet_s}"
+            )
         if rate_window_s <= 0:
             raise ValueError(f"rate_window_s must be positive, got {rate_window_s}")
 
@@ -120,6 +127,7 @@ class EventThrottler:
         self.error_escalation_threshold = int(error_escalation_threshold)
         self.error_escalation_window_s = float(error_escalation_window_s)
         self.error_dedup_window_s = float(error_dedup_window_s)
+        self.recovery_quiet_s = float(recovery_quiet_s)
         self.tempo_boost = tempo_boost
         self.rate_window_s = float(rate_window_s)
         self.history_window_s = float(history_window_s)
@@ -128,6 +136,8 @@ class EventThrottler:
         self._tokens: float = self.capacity
         self._last_refill: float | None = None
         self._last_error_emit: float | None = None
+        self._last_error_seen_at: float | None = None
+        self._in_incident: bool = False
         self._recent_arrivals: deque[float] = deque()
         self._recent_errors: deque[float] = deque()
         self._seen_error_signatures: dict[str, float] = {}
@@ -223,6 +233,36 @@ class EventThrottler:
             arpeggio_step_ms=48.0,
         )
 
+    @staticmethod
+    def _build_recovery_event() -> SoundEvent:
+        """Peaceful ascending major-9th arpeggio announcing post-incident recovery."""
+        return SoundEvent(
+            kind="recovery",
+            pitch_hz=261.63,  # C4 -> G4 -> B4 -> D5
+            chord_pitches_hz=(392.0, 493.88, 587.33),
+            duration_ms=220.0,
+            gain=0.32,
+            waveform="sine",
+            priority=PRIORITY_SUCCESS,
+            pan=0.0,
+            arpeggio_step_ms=55.0,
+        )
+
+    def check_recovery(self) -> SoundEvent | None:
+        """Return a recovery arpeggio if an active incident has remained error-free long enough."""
+        if (
+            not self._in_incident
+            or self.recovery_quiet_s <= 0.0
+            or self._last_error_seen_at is None
+        ):
+            return None
+        now = self._clock()
+        if (now - self._last_error_seen_at) >= self.recovery_quiet_s:
+            self._in_incident = False
+            self.stats.recovery_emitted += 1
+            return self._build_recovery_event()
+        return None
+
     def process(
         self,
         event: SoundEvent,
@@ -244,6 +284,7 @@ class EventThrottler:
         is_warn = event.kind == "warn"
         if is_error:
             self.stats.error_seen += 1
+            self._last_error_seen_at = now
         elif is_warn:
             self.stats.warn_seen += 1
 
@@ -292,6 +333,7 @@ class EventThrottler:
             self.stats.error_emitted += 1
 
             if len(self._recent_errors) >= self.error_escalation_threshold:
+                self._in_incident = True
                 self.stats.incident_emitted += 1
                 return self._escalate_to_incident(event)
 
@@ -310,6 +352,12 @@ class EventThrottler:
                     arpeggio_step_ms=event.arpeggio_step_ms,
                 )
             return event
+
+        # If an incident storm has been error-free long enough, emit the recovery melody!
+        recovery = self.check_recovery()
+        if recovery is not None:
+            self.stats.total_emitted += 1
+            return recovery
 
         if (
             event.priority <= PRIORITY_NORMAL

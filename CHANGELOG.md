@@ -2,6 +2,15 @@
 
 All notable changes to `log-sonifier` are documented in this file.
 
+## [1.2.0] - 2026-12-18
+
+### Added
+- **Procedural acoustic instrument timbres (`--timbre synth|marimba|glass|kalimba`):** Pure-NumPy FM glass bell (`generate_fm_bell`), wooden marimba bar (`generate_marimba_tone`), and vectorized Karplus-Strong plucked kalimba (`generate_karplus_strong`), plus live cycling via the `i` hotkey.
+- **Post-incident recovery melody (`--recovery-quiet`):** Automatically plays a warm ascending C-major-9th arpeggio once an error storm (`incident`) stays error-free for the configured quiet window.
+- **TUI v2 Studio Console (`--tui --hold`):** Adds real-time stereo L/R VU meters from `AudioMixer`, live log severity filtering (`f`: `all` → `warn+` → `error`), log scroll pause (`Space`), automatic exit summary, and `--hold` post-run inspection banner.
+- **One-command Docker & Kubernetes shortcuts:** `log-sonifier docker <container>` and `log-sonifier k8s <pod>` wrap `docker logs -f` / `kubectl logs -f` directly.
+- **Zero-install browser playground (`docs/index.html`) & production `Dockerfile`:** Interactive Web Audio demo hosted on GitHub Pages plus multi-stage container image for sidecar deployments.
+
 ## [1.1.0] - 2026-12-18
 
 ### Added
