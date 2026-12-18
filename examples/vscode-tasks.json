@@ -1,0 +1,27 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Sonified pytest (build profile)",
+      "type": "shell",
+      "command": "log-sonifier --profile build --hud --summary run -- pytest -v",
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      }
+    },
+    {
+      "label": "Sonified demo stream (pentatonic + drone + HUD)",
+      "type": "shell",
+      "command": "log-sonifier --profile pentatonic --drone --hud --highlight --keys --summary run -- python -u scripts/fake_logs.py",
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      }
+    }
+  ]
+}

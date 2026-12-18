@@ -31,6 +31,7 @@ VALID_PROFILES: tuple[str, ...] = (
 PRIORITY_NORMAL = 1
 PRIORITY_SUCCESS = 3
 PRIORITY_WARN = 5
+PRIORITY_ANOMALY = 7
 PRIORITY_ERROR = 10
 PRIORITY_INCIDENT = 15
 
@@ -165,6 +166,7 @@ class SoundEvent:
     chord_pitches_hz: tuple[float, ...] = ()
     metric_value: float | None = None
     pan: float = 0.0
+    arpeggio_step_ms: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.kind:
@@ -181,6 +183,10 @@ class SoundEvent:
             )
         if not (-1.0 <= self.pan <= 1.0):
             raise ValueError(f"pan must be in [-1.0, 1.0], got {self.pan}")
+        if self.arpeggio_step_ms < 0:
+            raise ValueError(
+                f"arpeggio_step_ms must be non-negative, got {self.arpeggio_step_ms}"
+            )
         for freq in self.chord_pitches_hz:
             if freq <= 0:
                 raise ValueError(f"All chord pitches must be positive, got {freq}")
@@ -208,6 +214,7 @@ class Rule:
     chord_pitches_hz: tuple[float, ...] = ()
     metric_mapping: MetricPitchMapping | None = None
     pan: float = 0.0
+    arpeggio_step_ms: float = 0.0
     ignore: bool = False
 
     @classmethod
@@ -225,6 +232,7 @@ class Rule:
         chord_pitches_hz: Sequence[float] = (),
         metric_mapping: MetricPitchMapping | None = None,
         pan: float = 0.0,
+        arpeggio_step_ms: float = 0.0,
         ignore: bool = False,
         flags: int = re.IGNORECASE,
     ) -> Rule:
@@ -241,6 +249,7 @@ class Rule:
                 priority=priority,
                 chord_pitches_hz=chord_tuple,
                 pan=float(pan),
+                arpeggio_step_ms=float(arpeggio_step_ms),
             )
         return cls(
             name=name,
@@ -254,6 +263,7 @@ class Rule:
             chord_pitches_hz=chord_tuple,
             metric_mapping=metric_mapping,
             pan=float(pan),
+            arpeggio_step_ms=float(arpeggio_step_ms),
             ignore=ignore,
         )
 
@@ -294,6 +304,7 @@ class Rule:
             chord_pitches_hz=chord_pitches,
             metric_value=metric_value,
             pan=self.pan if pan_override is None else pan_override,
+            arpeggio_step_ms=self.arpeggio_step_ms,
         )
 
 
@@ -480,14 +491,15 @@ def default_rules(profile: str = "ambient") -> list[Rule]:
                 name="success",
                 pattern=r"\b(PASSED|SUCCESS|SUCCEEDED|COMPILED|BUILT|DONE|ALL CHECKS PASSED)\b",
                 kind="success",
-                # Bright C-major triad (C5, E5, G5)
+                # Bright ascending C-major arpeggio motif (C5 -> E5 -> G5)
                 pitch_hz=523.25,
                 chord_pitches_hz=(659.25, 783.99),
-                duration_ms=180.0,
-                gain=0.26,
+                duration_ms=130.0,
+                gain=0.28,
                 waveform="sine",
                 priority=PRIORITY_SUCCESS,
                 pan=-0.2,
+                arpeggio_step_ms=42.0,
             ),
             Rule.compile(
                 name="normal",
@@ -692,6 +704,9 @@ def load_rules_from_toml(path: str | Path) -> list[Rule]:
 
         metric_mapping = _parse_metric_table(entry, str(entry["name"]))
         pan_val = _as_float(entry.get("pan", 0.0), "pan", str(entry["name"]))
+        arp_val = _as_float(
+            entry.get("arpeggio_step_ms", 0.0), "arpeggio_step_ms", str(entry["name"])
+        )
 
         rules.append(
             Rule.compile(
@@ -706,6 +721,7 @@ def load_rules_from_toml(path: str | Path) -> list[Rule]:
                 chord_pitches_hz=[float(freq) for freq in chord_pitches],
                 metric_mapping=metric_mapping,
                 pan=pan_val,
+                arpeggio_step_ms=arp_val,
                 flags=flags,
             )
         )

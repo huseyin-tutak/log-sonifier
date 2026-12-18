@@ -5,15 +5,15 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Typed: PEP 561](https://img.shields.io/badge/typing-typed-brightgreen.svg)](src/log_sonifier/py.typed)
 
-Real-time procedural ambient audio monitor for streaming terminal logs.
+Real-time procedural ambient audio monitor for streaming terminal logs, multi-service files, network Syslog sockets, and remote SSH servers.
 
-Pipe any long-running build, Docker container, or server log stream into `log-sonifier`—or wrap commands directly with `log-sonifier run -- ...` or tail files with `--follow`. Every line is forwarded verbatim to `stdout` while matched events are synthesized in real time into unobtrusive, stereo ambient tones.
+Pipe any long-running build, Docker container, or server log stream into `log-sonifier`—or wrap commands directly with `log-sonifier run -- ...`, tail multiple service files in stereo (`--follow`), listen on UDP/TCP (`--listen`), or stream live audio to your local browser (`--web`). Every line is forwarded verbatim to `stdout` while matched events are synthesized in real time into unobtrusive, stereo ambient audio.
 
 ### Why Procedural Synthesis Instead of Audio Files?
 
-- **Zero external media assets:** No `.wav` or `.mp3` files to bundle or license—every click, minor warning interval, major build chime, error triad, and incident chord is synthesized on the fly with `numpy` oscillators, smooth ADSR envelopes, optional pentatonic quantization, ambient reverb, and equal-power stereo panning.
-- **Metric-, JSON-, and traffic-aware acoustics:** Captures `latency=450ms` / JSON `latency_ms` fields to map pitch musically, pans services spatially by name, adapts tempo under bursts, and escalates sustained error storms into distinct incident chords—always soft-limited to `[-1.0, 1.0]`.
-- **Non-blocking, O(1) streaming WAV & headless-safe:** Synthesis and polyphonic stereo mixing run on a background thread (`threading` + `queue` + `sounddevice`) with an LRU waveform cache. Measured throughput exceeds **35,000 lines/sec (~27 µs/line overhead)**.
+- **Zero external media assets:** No `.wav` or `.mp3` files to bundle or license—every soft click, minor warning interval, ascending build arpeggio, error chord, descending incident motif, shimmering anomaly chime, and health-reactive ambient drone is synthesized on the fly with `numpy`.
+- **Metric-, JSON-, and anomaly-aware acoustics:** Captures `latency=450ms` / JSON `latency_ms` fields for musical pentatonic pitch mapping, pans services across stereo, ducks normal clicks during critical errors (*sidechain ducking*), and detects unexpected Z-score latency spikes automatically—always soft-limited to `[-1.0, 1.0]`.
+- **Non-blocking, O(1) streaming WAV & headless-safe:** Synthesis and stereo mixing run on a background thread (`threading` + `queue` + `sounddevice`) with an LRU waveform cache. Measured throughput exceeds **35,000 lines/sec (~27 µs/line overhead)**.
 
 ## Installation
 
@@ -27,29 +27,34 @@ python -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 ```
 
+Package manager templates are also included under [`packaging/scoop/`](packaging/scoop/log-sonifier.json) and [`packaging/homebrew/`](packaging/homebrew/log-sonifier.rb).
+
 ## Quick Start
 
 ```bash
-# Command-wrapper mode (no pipe buffering even on Windows PowerShell 5.1; preserves exit code)
-log-sonifier --profile pentatonic --hud --summary run -- python -u scripts/fake_logs.py
+# Command-wrapper mode (real-time streaming on Windows/macOS/Linux; preserves exit code)
+log-sonifier --profile pentatonic --drone --hud --highlight --keys --summary run -- python -u scripts/fake_logs.py
 
-# Classic stdin pipe
-docker logs -f api-server | log-sonifier --profile ambient --volume 0.5 --hud
+# Interactive config wizard (creates ./log-sonifier.toml)
+log-sonifier init
 
-# Follow a growing log file (tail -f with rotation/truncation support)
-log-sonifier --follow app.log --idle-alert 30 --hud --highlight
+# Multi-file stereo orchestra (left -> center -> right panning per file)
+log-sonifier --follow api.log --follow worker.log --follow db.log --prefix-source --hud
+
+# Listen on UDP/TCP Syslog socket
+log-sonifier --listen udp:5514 --profile http --hud
+
+# Remote SSH browser audio bridge + live oscilloscope (zero extra dependencies)
+log-sonifier --no-audio --web 127.0.0.1:8765 run -- python -u scripts/fake_logs.py
+
+# Build / test runner monitoring (ascending C-major arpeggio on PASSED)
+log-sonifier --profile build --report session.md --summary run -- pytest -v
+
+# Incident/anomaly Slack or Discord webhooks + idle dead-man's switch
+log-sonifier --idle-alert 30 --webhook https://hooks.slack.com/services/... --notify --follow app.log
 
 # Audition all sounds of a profile in 2 seconds
-log-sonifier --profile retro --test-sounds
-
-# Build / test runner monitoring (bright major chord on PASSED, deep chord on FAILED)
-log-sonifier --profile build run -- pytest -v
-
-# Silence noisy healthchecks while keeping warnings & errors
-docker logs -f api | log-sonifier --profile http --ignore "/healthz" --ignore "kube-probe"
-
-# Stream stereo WAV recording without opening a speaker device
-python scripts/make_demo.py --duration 12 --profile pentatonic --out demo.wav
+log-sonifier --profile pentatonic --test-sounds
 ```
 
 ## Built-in Profiles
@@ -59,7 +64,7 @@ python scripts/make_demo.py --duration 12 --profile pentatonic --out demo.wav
 | `ambient` | Soft center sine clicks, right-panned minor third for `WARN`, warm A-minor triad for `ERROR` |
 | `minimal` | Ultra-quiet, short cues for long background sessions |
 | `pentatonic` | C-major pentatonic quantized ambient tones for zero ear fatigue |
-| `build` | Bright C-major chord on `PASSED`/`BUILT`, warning interval on `SKIPPED`, deep triad on `FAILED` |
+| `build` | Ascending C-major arpeggio on `PASSED`/`BUILT`, warning interval on `SKIPPED`, deep triad on `FAILED` |
 | `http` | HTTP status-code aware (`5xx` error, `4xx` warn, `2xx` click with latency pitch) |
 | `retro` | 8-bit chiptune square/triangle waves |
 
@@ -67,26 +72,45 @@ python scripts/make_demo.py --duration 12 --profile pentatonic --out demo.wav
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `run -- <cmd...>` | — | Wrap a command directly, streaming stdout/stderr in real time and returning its exit code |
-| `-f`, `--follow FILE` | `None` | Follow a log file (`tail -f` style with rotation & truncation detection; add `--from-start`) |
+| `run -- <cmd...>` | — | Wrap a command directly, streaming stdout/stderr in real time and preserving exit code |
+| `init` | — | Interactive wizard to generate `./log-sonifier.toml` |
+| `-f`, `--follow FILE` | `[]` | Follow one or more files in real time (`tail -f` with rotation + stereo panning; add `--from-start`, `--prefix-source`) |
+| `--listen SPEC` | `None` | Listen for network logs (`udp:PORT`, `tcp:HOST:PORT`) |
+| `--web [HOST:]PORT` | `None` | Start HTTP + SSE browser audio bridge and live Web Audio oscilloscope |
 | `--profile NAME` | `ambient` | Built-in profile (`ambient`, `minimal`, `pentatonic`, `build`, `http`, `retro`) |
-| `--rules PATH` | auto | Custom TOML rules (`./log-sonifier.toml` auto-discovered unless `--no-auto-config`) |
-| `--hot-reload` | `False` | Reload `--rules` TOML file automatically on disk edits |
+| `--rules PATH` | auto | Custom TOML rules (`./log-sonifier.toml` auto-discovered unless `--no-auto-config`; add `--hot-reload`) |
 | `--ignore REGEX` | `[]` | Silence lines matching regex (repeatable) |
 | `--scale NAME` | auto | Musical quantization (`none`, `pentatonic`, `minor`, `chromatic`) |
 | `--reverb FLOAT` | `0.2` | Ambient multi-tap reverb wet amount (`0.0`–`1.0`) |
-| `--volume FLOAT` | `0.6` | Master volume multiplier (`0.0`–`2.0`) |
-| `--rate-limit FLOAT` | `8.0` | Max non-error sound events per second |
-| `--mute-normal` | `False` | Silence normal clicks; keep `WARN` / `ERROR` / `incident` cues |
-| `--idle-alert SEC` | `None` | Play a soft reminder chime if log flow stalls for `SEC` seconds |
-| `--list-devices` / `--device` | default | List or choose output audio device |
-| `--test-sounds` | `False` | Audition active profile cues |
+| `--drone` | `False` | Subtle health-reactive ambient background drone pad |
+| `--no-ducking` | `False` | Disable sidechain ducking during `ERROR`/`incident` alerts |
+| `--anomaly-z FLOAT` | `3.0` | Z-score threshold for statistical latency spike chimes (`--no-anomaly` to disable) |
+| `--idle-alert SEC` | `None` | Play a chime if log flow stalls for `SEC` seconds |
+| `--webhook URL` / `--notify` | `None` | Rate-limited Slack/Discord JSON webhooks and desktop alerts on incidents/anomalies/stalls |
+| `--report FILE` | `None` | Export session telemetry report (`.json` or `.md`) with `p50`/`p95`/`p99` latency |
 | `--record PATH` | `None` | Stream 16-bit PCM WAV directly to disk (O(1) RAM) |
-| `--no-audio` / `--mono` | `False` | Disable speaker output / force mono instead of stereo |
-| `--hud` | `False` | Pinned single-line `rich` status bar on `stderr` with live sparkline (`▁▂▄█`) |
-| `--highlight` | `False` | ANSI colorize `WARN`/`ERROR`/`SUCCESS` lines on interactive TTY `stdout` |
-| `--keys` | `False` | Enable live hotkeys (`m` mute, `+`/`-` volume, `n` toggle normal, `t` test sound) |
-| `--summary` | `False` | Print session stats to `stderr` on exit |
+| `--hud` / `--highlight` / `--keys` | `False` | Pinned sparkline HUD on `stderr`, ANSI log colorization, live hotkeys (`m`, `+`, `-`, `n`, `t`) |
+| `--completions SHELL` | `None` | Print tab-completion script for `bash`, `zsh`, `fish`, or `powershell` |
+| `--test-sounds` / `--list-devices` | `False` | Audition active profile cues / list output audio devices |
+
+## Shell Tab Completion
+
+```bash
+# Bash
+eval "$(log-sonifier --completions bash)"
+
+# Zsh
+eval "$(log-sonifier --completions zsh)"
+
+# PowerShell
+log-sonifier --completions powershell | Out-String | Invoke-Expression
+```
+
+## Integrations & Examples
+
+- Docker Compose multi-service stack: [`examples/docker-compose.yml`](examples/docker-compose.yml)
+- VS Code tasks template: [`examples/vscode-tasks.json`](examples/vscode-tasks.json)
+- Deterministic WAV / MP4 showcase generator: [`scripts/make_demo.py`](scripts/make_demo.py)
 
 ## Benchmark & Quality Checks
 

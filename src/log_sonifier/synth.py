@@ -65,6 +65,7 @@ DEFAULT_ENVELOPES: dict[str, ADSR] = {
     "normal": ADSR(attack_ms=3.0, decay_ms=10.0, sustain_level=0.15, release_ms=18.0),
     "success": ADSR(attack_ms=6.0, decay_ms=30.0, sustain_level=0.45, release_ms=70.0),
     "warn": ADSR(attack_ms=8.0, decay_ms=30.0, sustain_level=0.45, release_ms=55.0),
+    "anomaly": ADSR(attack_ms=6.0, decay_ms=25.0, sustain_level=0.45, release_ms=65.0),
     "error": ADSR(attack_ms=12.0, decay_ms=55.0, sustain_level=0.55, release_ms=120.0),
     "incident": ADSR(attack_ms=15.0, decay_ms=80.0, sustain_level=0.65, release_ms=180.0),
     "idle": ADSR(attack_ms=18.0, decay_ms=45.0, sustain_level=0.40, release_ms=110.0),
@@ -380,6 +381,51 @@ def synthesize_chord(
     return soft_limit(shaped.astype(np.float32))
 
 
+def synthesize_arpeggio(
+    frequencies_hz: Sequence[float],
+    note_duration_ms: float,
+    *,
+    step_ms: float = 40.0,
+    waveform: Waveform = "sine",
+    adsr: ADSR | None = None,
+    gain: float = 0.35,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+) -> Float32Array:
+    """Synthesize a staggered multi-note melodic arpeggio motif strictly in ``[-1.0, 1.0]``."""
+    if not frequencies_hz:
+        raise ValueError("frequencies_hz must contain at least one frequency")
+    if step_ms < 0:
+        raise ValueError(f"step_ms must be non-negative, got {step_ms}")
+    if gain < 0:
+        raise ValueError(f"gain must be non-negative, got {gain}")
+
+    note_samples = _validate_signal_params(frequencies_hz[0], note_duration_ms, sample_rate)
+    if note_samples == 0 or gain == 0.0:
+        for freq in frequencies_hz[1:]:
+            if freq <= 0:
+                raise ValueError(f"freq_hz must be positive, got {freq}")
+        return np.zeros(note_samples, dtype=np.float32)
+
+    step_samples = int(round(sample_rate * (step_ms / 1000.0)))
+    total_samples = note_samples + step_samples * (len(frequencies_hz) - 1)
+    acc = np.zeros(total_samples, dtype=np.float64)
+    per_note_gain = gain / math.sqrt(len(frequencies_hz))
+
+    for idx, freq in enumerate(frequencies_hz):
+        note = synthesize_tone(
+            freq,
+            note_duration_ms,
+            waveform=waveform,
+            adsr=adsr,
+            gain=per_note_gain,
+            sample_rate=sample_rate,
+        )
+        start = idx * step_samples
+        acc[start : start + note.size] += note.astype(np.float64)
+
+    return soft_limit(acc.astype(np.float32))
+
+
 @lru_cache(maxsize=256)
 def _synthesize_cached(
     kind: str,
@@ -390,11 +436,22 @@ def _synthesize_cached(
     sample_rate: int,
     adsr: ADSR,
     reverb: float,
+    arpeggio_step_ms: float,
 ) -> Float32Array:
     if len(freqs) == 1:
         mono = synthesize_tone(
             freqs[0],
             duration_ms,
+            waveform=waveform,
+            adsr=adsr,
+            gain=effective_gain,
+            sample_rate=sample_rate,
+        )
+    elif arpeggio_step_ms > 0.0:
+        mono = synthesize_arpeggio(
+            freqs,
+            duration_ms,
+            step_ms=arpeggio_step_ms,
             waveform=waveform,
             adsr=adsr,
             gain=effective_gain,
@@ -463,4 +520,5 @@ def synthesize_event(
         sample_rate,
         envelope_cfg,
         round(reverb, 3),
+        round(event.arpeggio_step_ms, 2),
     )

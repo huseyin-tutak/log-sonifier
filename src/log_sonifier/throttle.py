@@ -173,22 +173,22 @@ class EventThrottler:
         )
 
     def _escalate_to_incident(self, event: SoundEvent) -> SoundEvent:
-        """Transform a repeated error storm event into a deeper, distinct incident chord."""
+        """Transform a repeated error storm event into a deeper descending incident motif."""
         root = max(82.41, round(event.pitch_hz * 0.5, 2))
         return SoundEvent(
             kind="incident",
-            pitch_hz=root,
+            pitch_hz=round(root * 1.4983, 2),
             chord_pitches_hz=(
                 round(root * 1.1892, 2),
-                round(root * 1.4983, 2),
-                round(root * 2.0, 2),
+                root,
             ),
-            duration_ms=max(event.duration_ms, 340.0),
+            duration_ms=max(event.duration_ms, 260.0),
             gain=min(0.65, round(event.gain * 1.25, 4)),
             waveform=event.waveform,
             priority=PRIORITY_INCIDENT,
             metric_value=event.metric_value,
             pan=0.0,
+            arpeggio_step_ms=48.0,
         )
 
     def process(self, event: SoundEvent) -> SoundEvent | None:

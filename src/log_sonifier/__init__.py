@@ -1,5 +1,7 @@
 """log-sonifier: Real-time procedural ambient audio monitor for terminal log streams."""
 
+from log_sonifier.anomaly import AnomalyDetector, AnomalyHit
+from log_sonifier.completions import SUPPORTED_SHELLS, generate_completions
 from log_sonifier.hotkeys import HotkeyListener, handle_hotkey
 from log_sonifier.hud import (
     HudSnapshot,
@@ -8,14 +10,20 @@ from log_sonifier.hud import (
     highlight_line_bytes,
     render_sparkline,
 )
+from log_sonifier.init_wizard import render_toml_config, run_init_wizard
+from log_sonifier.network import NetworkListener, parse_listen_spec
+from log_sonifier.notify import AlertNotifier
 from log_sonifier.player import (
+    AmbientDrone,
     AudioMixer,
     AudioPlayer,
     StreamingWavWriter,
     list_audio_devices,
     write_wav_timeline,
 )
+from log_sonifier.report import SessionReport
 from log_sonifier.rules import (
+    PRIORITY_ANOMALY,
     PRIORITY_ERROR,
     PRIORITY_INCIDENT,
     PRIORITY_NORMAL,
@@ -46,16 +54,22 @@ from log_sonifier.synth import (
     quantize_frequency,
     soft_limit,
     synth_cache_info,
+    synthesize_arpeggio,
     synthesize_chord,
     synthesize_event,
     synthesize_tone,
 )
 from log_sonifier.throttle import EventThrottler, ThrottleStats
+from log_sonifier.web import WebBridgeServer, parse_web_spec
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "ADSR",
+    "AlertNotifier",
+    "AmbientDrone",
+    "AnomalyDetector",
+    "AnomalyHit",
     "AudioMixer",
     "AudioPlayer",
     "DEFAULT_SAMPLE_RATE",
@@ -64,6 +78,8 @@ __all__ = [
     "HudSnapshot",
     "LiveHUD",
     "MetricPitchMapping",
+    "NetworkListener",
+    "PRIORITY_ANOMALY",
     "PRIORITY_ERROR",
     "PRIORITY_INCIDENT",
     "PRIORITY_NORMAL",
@@ -71,11 +87,14 @@ __all__ = [
     "PRIORITY_WARN",
     "Rule",
     "RuleMatcher",
+    "SUPPORTED_SHELLS",
+    "SessionReport",
     "SoundEvent",
     "StreamingWavWriter",
     "ThrottleStats",
     "VALID_PROFILES",
     "VALID_SCALES",
+    "WebBridgeServer",
     "__version__",
     "apply_ambient_reverb",
     "build_status_text",
@@ -84,6 +103,7 @@ __all__ = [
     "default_rules",
     "discover_config_path",
     "generate_adsr_envelope",
+    "generate_completions",
     "generate_sine_wave",
     "generate_square_wave",
     "generate_triangle_wave",
@@ -92,11 +112,16 @@ __all__ = [
     "list_audio_devices",
     "load_rules_from_toml",
     "pan_mono_to_stereo",
+    "parse_listen_spec",
+    "parse_web_spec",
     "quantize_frequency",
     "render_sparkline",
+    "render_toml_config",
+    "run_init_wizard",
     "service_to_pan",
     "soft_limit",
     "synth_cache_info",
+    "synthesize_arpeggio",
     "synthesize_chord",
     "synthesize_event",
     "synthesize_tone",

@@ -1,0 +1,319 @@
+"""Zero-dependency HTTP + SSE browser audio bridge and live Web Audio oscilloscope."""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from log_sonifier.rules import SoundEvent
+
+_DASHBOARD_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>log-sonifier — Live Browser Audio Bridge</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: #0b1018; color: #e2e8f0; padding: 20px;
+  }
+  .wrap { max-width: 900px; margin: 0 auto; }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  h1 { font-size: 18px; margin: 0; color: #38bdf8; }
+  button {
+    background: #0284c7; color: #fff; border: 0; border-radius: 6px;
+    padding: 8px 14px; font: inherit; cursor: pointer; font-weight: 600;
+  }
+  button.active { background: #16a34a; }
+  .stats {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+    gap: 10px; margin: 16px 0;
+  }
+  .card {
+    background: #111827; border: 1px solid #1f2937; border-radius: 8px; padding: 10px 12px;
+  }
+  .label { font-size: 11px; color: #94a3b8; text-transform: uppercase; }
+  .val { font-size: 20px; font-weight: 700; margin-top: 4px; }
+  .err { color: #f87171; } .warn { color: #facc15; } .anom { color: #c084fc; }
+  canvas {
+    width: 100%; height: 180px; background: #060a10; border: 1px solid #1f2937;
+    border-radius: 8px; display: block;
+  }
+  #feed {
+    margin-top: 14px; height: 220px; overflow-y: auto; background: #060a10;
+    border: 1px solid #1f2937; border-radius: 8px; padding: 10px; font-size: 12px;
+  }
+  .row { padding: 2px 0; border-bottom: 1px solid #0f172a; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>log-sonifier // live remote audio bridge</h1>
+    <button id="audioBtn">Enable Browser Audio</button>
+  </header>
+  <div class="stats">
+    <div class="card"><div class="label">Events</div><div class="val" id="sEvents">0</div></div>
+    <div class="card">
+      <div class="label">Warnings</div><div class="val warn" id="sWarns">0</div>
+    </div>
+    <div class="card"><div class="label">Errors</div><div class="val err" id="sErrors">0</div></div>
+    <div class="card">
+      <div class="label">Anomalies</div><div class="val anom" id="sAnom">0</div>
+    </div>
+    <div class="card"><div class="label">Last Pitch</div><div class="val" id="sPitch">—</div></div>
+  </div>
+  <canvas id="scope" width="860" height="180"></canvas>
+  <div id="feed"></div>
+</div>
+<script>
+let ctx = null, analyser = null, masterGain = null, enabled = false;
+const counts = { events: 0, warns: 0, errors: 0, anom: 0 };
+const btn = document.getElementById("audioBtn");
+const feed = document.getElementById("feed");
+const canvas = document.getElementById("scope");
+const g = canvas.getContext("2d");
+
+btn.onclick = () => {
+  if (!ctx) {
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    masterGain = ctx.createGain();
+    masterGain.gain.value = 0.6;
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    masterGain.connect(analyser);
+    analyser.connect(ctx.destination);
+    drawScope();
+  }
+  enabled = !enabled;
+  if (enabled && ctx.state === "suspended") ctx.resume();
+  btn.textContent = enabled ? "Audio Active (Mute)" : "Enable Browser Audio";
+  btn.classList.toggle("active", enabled);
+};
+
+function playEvent(ev) {
+  if (!enabled || !ctx) return;
+  const freqs = ev.frequencies_hz || [ev.pitch_hz];
+  const step = (ev.arpeggio_step_ms || 0) / 1000;
+  const dur = Math.max(0.025, (ev.duration_ms || 40) / 1000);
+  const panner = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+  if (panner) { panner.pan.value = ev.pan || 0; panner.connect(masterGain); }
+  const target = panner || masterGain;
+  const base = ctx.currentTime + 0.005;
+  freqs.forEach((f, idx) => {
+    const osc = ctx.createOscillator();
+    const env = ctx.createGain();
+    osc.type = ev.waveform === "square"
+      ? "square"
+      : (ev.waveform === "triangle" ? "triangle" : "sine");
+    osc.frequency.value = f;
+    const t0 = base + idx * step;
+    const peak = Math.min(0.6, (ev.gain || 0.15) / Math.sqrt(freqs.length));
+    env.gain.setValueAtTime(0.0001, t0);
+    env.gain.linearRampToValueAtTime(peak, t0 + 0.01);
+    env.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(env); env.connect(target);
+    osc.start(t0); osc.stop(t0 + dur + 0.02);
+  });
+}
+
+function drawScope() {
+  requestAnimationFrame(drawScope);
+  g.fillStyle = "#060a10"; g.fillRect(0, 0, canvas.width, canvas.height);
+  if (!analyser) return;
+  const buf = new Uint8Array(analyser.fftSize);
+  analyser.getByteTimeDomainData(buf);
+  g.strokeStyle = "#38bdf8"; g.lineWidth = 2; g.beginPath();
+  const slice = canvas.width / buf.length;
+  for (let i = 0; i < buf.length; i++) {
+    const y = (buf[i] / 128.0) * (canvas.height / 2);
+    if (i === 0) g.moveTo(0, y); else g.lineTo(i * slice, y);
+  }
+  g.stroke();
+}
+
+const es = new EventSource("/events");
+es.onmessage = (msg) => {
+  const ev = JSON.parse(msg.data);
+  counts.events++;
+  if (ev.kind === "warn") counts.warns++;
+  if (ev.kind === "error" || ev.kind === "incident") counts.errors++;
+  if (ev.kind === "anomaly") counts.anom++;
+  document.getElementById("sEvents").textContent = counts.events;
+  document.getElementById("sWarns").textContent = counts.warns;
+  document.getElementById("sErrors").textContent = counts.errors;
+  document.getElementById("sAnom").textContent = counts.anom;
+  document.getElementById("sPitch").textContent = ev.pitch_hz.toFixed(0) + " Hz";
+  playEvent(ev);
+  const row = document.createElement("div");
+  row.className = "row";
+  const pan = (ev.pan || 0).toFixed(2);
+  row.textContent = `[${ev.kind}] ${ev.pitch_hz.toFixed(1)}Hz pan=${pan} ${ev.line || ""}`;
+  feed.prepend(row);
+  while (feed.children.length > 80) feed.removeChild(feed.lastChild);
+};
+</script>
+</body>
+</html>
+"""
+
+
+def parse_web_spec(spec: str) -> tuple[str, int]:
+    """Parse ``PORT`` or ``HOST:PORT`` for ``--web``."""
+    stripped = spec.strip()
+    if ":" in stripped:
+        host, port_str = stripped.rsplit(":", 1)
+        host = host or "127.0.0.1"
+    else:
+        host = "127.0.0.1"
+        port_str = stripped
+    try:
+        port = int(port_str)
+    except ValueError as exc:
+        raise ValueError(f"Invalid --web port {port_str!r}") from exc
+    if not (0 <= port <= 65535):
+        raise ValueError(f"Port must be in [0, 65535], got {port}")
+    return host, port
+
+
+class WebBridgeServer:
+    """Lightweight HTTP + SSE server streaming :class:`SoundEvent` payloads to browsers."""
+
+    def __init__(self, spec: str = "127.0.0.1:8765") -> None:
+        self.host, self.requested_port = parse_web_spec(spec)
+        self._subscribers: list[queue.Queue[str | None]] = []
+        self._sub_lock = threading.Lock()
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.bound_port: int = self.requested_port
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.bound_port}/"
+
+    def publish(self, event: SoundEvent, *, line_preview: str = "") -> None:
+        """Broadcast a sound event to all connected SSE clients without blocking."""
+        payload = json.dumps(
+            {
+                "kind": event.kind,
+                "pitch_hz": event.pitch_hz,
+                "frequencies_hz": list(event.frequencies_hz),
+                "duration_ms": event.duration_ms,
+                "gain": event.gain,
+                "waveform": event.waveform,
+                "pan": event.pan,
+                "arpeggio_step_ms": event.arpeggio_step_ms,
+                "metric_value": event.metric_value,
+                "line": line_preview[:140],
+            }
+        )
+        with self._sub_lock:
+            for sub in list(self._subscribers):
+                try:
+                    sub.put_nowait(payload)
+                except queue.Full:
+                    pass
+
+    def _register(self) -> queue.Queue[str | None]:
+        q: queue.Queue[str | None] = queue.Queue(maxsize=128)
+        with self._sub_lock:
+            self._subscribers.append(q)
+        return q
+
+    def _unregister(self, q: queue.Queue[str | None]) -> None:
+        with self._sub_lock:
+            if q in self._subscribers:
+                self._subscribers.remove(q)
+
+    def start(self) -> str:
+        """Start the background HTTP server and return its URL."""
+        if self._server is not None:
+            return self.url
+
+        bridge = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, _format: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path in ("/", "/index.html"):
+                    body = _DASHBOARD_HTML.encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/health":
+                    body = b'{"status":"ok"}'
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/events":
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+
+                    sub = bridge._register()
+                    try:
+                        while True:
+                            try:
+                                msg = sub.get(timeout=0.5)
+                            except queue.Empty:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                                continue
+                            if msg is None:
+                                break
+                            self.wfile.write(f"data: {msg}\n\n".encode())
+                            self.wfile.flush()
+                    except OSError:
+                        pass
+                    finally:
+                        bridge._unregister(sub)
+                    return
+
+                self.send_error(HTTPStatus.NOT_FOUND)
+
+        server = ThreadingHTTPServer((self.host, self.requested_port), _Handler)
+        server.daemon_threads = True
+        self._server = server
+        self.bound_port = int(server.server_address[1])
+        self._thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.1},
+            name="log-sonifier-web",
+            daemon=True,
+        )
+        self._thread.start()
+        return self.url
+
+    def stop(self) -> None:
+        """Close all SSE streams and shut down the HTTP server cleanly."""
+        with self._sub_lock:
+            for sub in self._subscribers:
+                try:
+                    sub.put_nowait(None)
+                except queue.Full:
+                    pass
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None

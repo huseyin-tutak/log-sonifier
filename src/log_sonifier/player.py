@@ -66,16 +66,109 @@ def list_audio_devices() -> list[dict[str, object]]:
     return outputs
 
 
-class AudioMixer:
-    """Thread-safe polyphonic float32 mixer supporting mono (1ch) or stereo (2ch) output."""
+class AmbientDrone:
+    """Continuous phase-accurate ambient drone pad whose harmonic tension follows error rate.
 
-    def __init__(self, *, max_voices: int = 16, channels: int = 1) -> None:
+    Healthy state (``tension == 0.0``) plays a warm open fifth + major third (C2, G2, E3).
+    As ``tension`` rises toward ``1.0``, harmony smoothly crossfades into a darker, tense
+    interval (C2, F#2, Eb3) to give peripheral awareness of system health.
+    """
+
+    def __init__(
+        self,
+        *,
+        sample_rate: int = DEFAULT_SAMPLE_RATE,
+        channels: int = 2,
+        gain: float = 0.06,
+    ) -> None:
+        if sample_rate <= 0:
+            raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+        if channels not in (1, 2):
+            raise ValueError(f"channels must be 1 or 2, got {channels}")
+        if not (0.0 <= gain <= 0.5):
+            raise ValueError(f"drone gain must be in [0.0, 0.5], got {gain}")
+        self.sample_rate = sample_rate
+        self.channels = channels
+        self.gain = float(gain)
+        self._tension: float = 0.0
+        self._phases: list[float] = [0.0, 0.0, 0.0, 0.0, 0.0]
+        self._lock = threading.Lock()
+
+    @property
+    def tension(self) -> float:
+        with self._lock:
+            return self._tension
+
+    def set_tension(self, value: float) -> None:
+        """Set harmonic tension in ``[0.0, 1.0]``."""
+        with self._lock:
+            self._tension = min(1.0, max(0.0, float(value)))
+
+    def render(self, frames: int, *, master_gain: float = 1.0) -> NDArray[np.float64]:
+        """Render ``frames`` continuous samples without phase discontinuities."""
+        if frames <= 0:
+            return (
+                np.zeros((0, 2), dtype=np.float64)
+                if self.channels == 2
+                else np.zeros(0, dtype=np.float64)
+            )
+        if master_gain <= 0.0 or self.gain <= 0.0:
+            return (
+                np.zeros((frames, 2), dtype=np.float64)
+                if self.channels == 2
+                else np.zeros(frames, dtype=np.float64)
+            )
+
+        # Frequencies: root C2, calm G2 & E3, tense F#2 & Eb3.
+        freqs = (65.41, 98.0, 164.81, 92.50, 155.56)
+        n = np.arange(frames, dtype=np.float64)
+        two_pi_over_sr = (2.0 * np.pi) / self.sample_rate
+
+        with self._lock:
+            tension = self._tension
+            waves: list[NDArray[np.float64]] = []
+            for idx, freq in enumerate(freqs):
+                phase0 = self._phases[idx]
+                angles = phase0 + two_pi_over_sr * freq * n
+                waves.append(np.sin(angles))
+                self._phases[idx] = float((phase0 + two_pi_over_sr * freq * frames) % (2.0 * np.pi))
+
+        calm = 0.45 * waves[1] + 0.25 * waves[2]
+        tense = 0.45 * waves[3] + 0.30 * waves[4]
+        blend = (1.0 - tension) * calm + tension * tense
+        scale = self.gain * master_gain * 0.55
+
+        if self.channels == 1:
+            return (0.50 * waves[0] + blend) * scale
+
+        # Subtle stereo width: root centered, upper voices gently spread left/right.
+        left = (0.50 * waves[0] + 0.85 * blend + 0.15 * waves[1]) * scale
+        right = (0.50 * waves[0] + 0.85 * blend - 0.15 * waves[1]) * scale
+        return np.column_stack((left, right))
+
+
+class AudioMixer:
+    """Thread-safe polyphonic float32 mixer with optional stereo, drone, and sidechain ducking."""
+
+    def __init__(
+        self,
+        *,
+        max_voices: int = 16,
+        channels: int = 1,
+        ducking: bool = False,
+        duck_level: float = 0.25,
+        drone: AmbientDrone | None = None,
+    ) -> None:
         if max_voices <= 0:
             raise ValueError(f"max_voices must be positive, got {max_voices}")
         if channels not in (1, 2):
             raise ValueError(f"channels must be 1 or 2, got {channels}")
         self.max_voices = max_voices
         self.channels = channels
+        self.ducking = ducking
+        self.duck_level = min(1.0, max(0.05, float(duck_level)))
+        self.drone = drone
+        self._duck_gain: float = 1.0
         self._voices: list[_ActiveVoice] = []
         self._lock = threading.Lock()
 
@@ -113,7 +206,7 @@ class AudioMixer:
                     return
             self._voices.append(_ActiveVoice(samples=buf, priority=priority))
 
-    def read(self, frames: int) -> Float32Array:
+    def read(self, frames: int, *, drone_master_gain: float = 1.0) -> Float32Array:
         """Render and advance ``frames`` samples in ``[-1.0, 1.0]``."""
         if frames <= 0:
             return (
@@ -122,11 +215,18 @@ class AudioMixer:
                 else np.empty(0, dtype=np.float32)
             )
 
-        mix: NDArray[np.float64] = (
+        low_mix: NDArray[np.float64] = (
             np.zeros((frames, 2), dtype=np.float64)
             if self.channels == 2
             else np.zeros(frames, dtype=np.float64)
         )
+        high_mix: NDArray[np.float64] = (
+            np.zeros((frames, 2), dtype=np.float64)
+            if self.channels == 2
+            else np.zeros(frames, dtype=np.float64)
+        )
+        has_high_priority = False
+
         with self._lock:
             remaining: list[_ActiveVoice] = []
             for voice in self._voices:
@@ -135,12 +235,38 @@ class AudioMixer:
                 if avail <= 0:
                     continue
                 n = min(frames, avail)
-                mix[:n] += voice.samples[voice.offset : voice.offset + n].astype(np.float64)
+                seg = voice.samples[voice.offset : voice.offset + n].astype(np.float64)
+                if self.ducking and voice.priority >= PRIORITY_ERROR:
+                    has_high_priority = True
+                    high_mix[:n] += seg
+                else:
+                    low_mix[:n] += seg
                 voice.offset += n
                 if voice.offset < total_len:
                     remaining.append(voice)
             self._voices = remaining
 
+            if self.ducking:
+                target_duck = self.duck_level if has_high_priority else 1.0
+                start_duck = self._duck_gain
+                # Fast attack when ducking down, gentle release when recovering.
+                step = 0.65 if target_duck < start_duck else 0.25
+                end_duck = start_duck + (target_duck - start_duck) * step
+                self._duck_gain = end_duck
+                env = np.linspace(start_duck, end_duck, frames, dtype=np.float64)
+            else:
+                env = None
+
+        if self.drone is not None:
+            low_mix += self.drone.render(frames, master_gain=drone_master_gain)
+
+        if env is not None:
+            if self.channels == 2:
+                low_mix *= env[:, np.newaxis]
+            else:
+                low_mix *= env
+
+        mix = low_mix + high_mix
         return soft_limit(mix.astype(np.float32))
 
     def clear(self) -> None:
@@ -317,7 +443,11 @@ class AudioPlayer:
         device: int | str | None = None,
         scale: ScaleName = "none",
         reverb: float = 0.2,
+        drone: bool = False,
+        drone_gain: float = 0.06,
+        ducking: bool = True,
         idle_alert_s: float | None = None,
+        on_idle_alert: Callable[[], None] | None = None,
         record_path: str | Path | None = None,
         enable_audio: bool = True,
         err_stream: TextIO | None = None,
@@ -346,12 +476,23 @@ class AudioPlayer:
         self.scale: ScaleName = scale
         self.reverb = float(reverb)
         self.idle_alert_s = idle_alert_s
+        self._on_idle_alert = on_idle_alert
         self.record_path = Path(record_path) if record_path is not None else None
         self.enable_audio = enable_audio
         self._err_stream = err_stream if err_stream is not None else sys.stderr
         self._clock = clock
 
-        self.mixer = AudioMixer(max_voices=max_voices, channels=channels)
+        self.drone: AmbientDrone | None = (
+            AmbientDrone(sample_rate=sample_rate, channels=channels, gain=drone_gain)
+            if drone
+            else None
+        )
+        self.mixer = AudioMixer(
+            max_voices=max_voices,
+            channels=channels,
+            ducking=ducking,
+            drone=self.drone,
+        )
         self._queue: queue.Queue[tuple[float, SoundEvent] | None] = queue.Queue(
             maxsize=queue_size
         )
@@ -398,6 +539,12 @@ class AudioPlayer:
         self._last_activity_at = now
         self._last_idle_alert_at = None
 
+    def set_error_rate(self, error_ratio: float) -> None:
+        """Update the ambient drone harmonic tension from the live error ratio (``0.0..1.0``)."""
+        if self.drone is not None:
+            # Reach full tension around 15% error rate.
+            self.drone.set_tension(min(1.0, max(0.0, error_ratio / 0.15)))
+
     def start(self) -> None:
         """Start the background synthesis thread, WAV stream, and sounddevice output."""
         if self._worker is not None and self._worker.is_alive():
@@ -440,7 +587,9 @@ class AudioPlayer:
             _time_info: object,
             _status: object,
         ) -> None:
-            rendered = self.mixer.read(frames)
+            with self._state_lock:
+                drone_vol = 0.0 if self._muted else self._volume
+            rendered = self.mixer.read(frames, drone_master_gain=drone_vol)
             if channels == 2:
                 outdata[:, :] = rendered
             else:
@@ -535,6 +684,11 @@ class AudioPlayer:
             self.idle_alerts_emitted += 1
             offset_s = max(0.0, now - (self._started_at or now))
             self._emit_synthesized(offset_s, _build_idle_alert_event())
+            if self._on_idle_alert is not None:
+                try:
+                    self._on_idle_alert()
+                except Exception:
+                    pass
 
     def _run_worker(self) -> None:
         while True:

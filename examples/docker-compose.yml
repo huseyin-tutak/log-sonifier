@@ -1,0 +1,40 @@
+# Demo multi-service stack to monitor with log-sonifier:
+#   docker compose -f examples/docker-compose.yml up -d
+#   log-sonifier --profile pentatonic --hud --drone run -- docker compose -f examples/docker-compose.yml logs -f
+
+services:
+  api:
+    image: alpine:3.20
+    command:
+      - /bin/sh
+      - -c
+      - |
+        i=0
+        while true; do
+          i=$$((i+1))
+          if [ $$((i % 15)) -eq 0 ]; then
+            echo '{"level":"error","service":"api","status":503,"latency_ms":640,"msg":"upstream unavailable"}'
+          elif [ $$((i % 5)) -eq 0 ]; then
+            echo '{"level":"warn","service":"api","status":429,"latency_ms":310,"msg":"rate limited"}'
+          else
+            echo '{"level":"info","service":"api","status":200,"latency_ms":24,"msg":"request ok"}'
+          fi
+          sleep 0.35
+        done
+
+  worker:
+    image: alpine:3.20
+    command:
+      - /bin/sh
+      - -c
+      - |
+        i=0
+        while true; do
+          i=$$((i+1))
+          if [ $$((i % 12)) -eq 0 ]; then
+            echo '{"level":"warn","service":"worker","latency_ms":480,"msg":"queue lag detected"}'
+          else
+            echo '{"level":"info","service":"worker","latency_ms":15,"msg":"job completed"}'
+          fi
+          sleep 0.5
+        done
