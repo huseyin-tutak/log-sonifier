@@ -1,9 +1,9 @@
-"""Optional live terminal status bar rendered strictly to stderr using Rich."""
+"""Optional live terminal status bar (with sparkline) and optional ANSI highlighting."""
 
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TextIO
 
@@ -12,6 +12,42 @@ from rich.control import Control, ControlType
 from rich.text import Text
 
 from log_sonifier.throttle import ThrottleStats
+
+_SPARK_BLOCKS = "▁▂▃▄▅▆▇█"
+
+_ANSI_RESET = b"\x1b[0m"
+_KIND_ANSI_PREFIX: dict[str, bytes] = {
+    "incident": b"\x1b[1;91m",
+    "error": b"\x1b[31m",
+    "warn": b"\x1b[33m",
+    "success": b"\x1b[32m",
+}
+
+
+def render_sparkline(values: Sequence[int]) -> str:
+    """Render a sequence of non-negative counts as a compact Unicode sparkline."""
+    if not values:
+        return ""
+    peak = max(values)
+    if peak <= 0:
+        return _SPARK_BLOCKS[0] * len(values)
+    last_idx = len(_SPARK_BLOCKS) - 1
+    return "".join(
+        _SPARK_BLOCKS[min(last_idx, int(round((max(0, v) / peak) * last_idx)))]
+        for v in values
+    )
+
+
+def highlight_line_bytes(raw_line: bytes, kind: str | None) -> bytes:
+    """Wrap a single log line in ANSI color codes while preserving trailing line endings."""
+    if kind is None or kind not in _KIND_ANSI_PREFIX:
+        return raw_line
+    prefix = _KIND_ANSI_PREFIX[kind]
+    if raw_line.endswith(b"\r\n"):
+        return prefix + raw_line[:-2] + _ANSI_RESET + b"\r\n"
+    if raw_line.endswith(b"\n"):
+        return prefix + raw_line[:-1] + _ANSI_RESET + b"\n"
+    return prefix + raw_line + _ANSI_RESET
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,13 +62,19 @@ class HudSnapshot:
     audio_mode: str
     profile: str
     last_metric_ms: float | None = None
+    history: tuple[int, ...] = ()
+    muted: bool = False
+    volume: float | None = None
 
 
 def build_status_text(snapshot: HudSnapshot) -> Text:
     """Format a compact, single-line Rich :class:`Text` status bar."""
     text = Text(no_wrap=True, overflow="ellipsis")
     text.append(" log-sonifier ", style="bold black on cyan")
-    text.append(f" [{snapshot.profile}|{snapshot.audio_mode}] ", style="dim")
+    mode = "MUTED" if snapshot.muted else snapshot.audio_mode
+    text.append(f" [{snapshot.profile}|{mode}] ", style="bold yellow" if snapshot.muted else "dim")
+    if snapshot.history:
+        text.append(render_sparkline(snapshot.history) + " ", style="bright_cyan")
     text.append(f"lines:{snapshot.lines_read} ", style="white")
     text.append(f"rate:{snapshot.events_per_min:.0f}/min ", style="cyan")
     text.append(f"played:{snapshot.played_events} ", style="green")
@@ -47,6 +89,8 @@ def build_status_text(snapshot: HudSnapshot) -> Text:
     )
     if snapshot.last_metric_ms is not None:
         text.append(f"  metric:{snapshot.last_metric_ms:.0f}ms", style="magenta")
+    if snapshot.volume is not None:
+        text.append(f"  vol:{snapshot.volume:.1f}", style="dim")
     return text
 
 
@@ -106,7 +150,6 @@ class LiveHUD:
     def _draw(self, snapshot: HudSnapshot) -> None:
         text = build_status_text(snapshot)
         if self._err_is_tty:
-            # Keep strictly single-line so carriage-return erase always cleans everything.
             max_width = max(20, self._console.width - 1)
             text.truncate(max_width, overflow="ellipsis")
             self._console.control(
@@ -151,6 +194,9 @@ class LiveHUD:
         stats: ThrottleStats,
         played_events: int,
         last_metric_ms: float | None = None,
+        history: Sequence[int] = (),
+        muted: bool = False,
+        volume: float | None = None,
         force: bool = False,
     ) -> None:
         """Redraw the status bar cleanly on the bottom line."""
@@ -158,8 +204,6 @@ class LiveHUD:
             return
 
         now = self._clock()
-        # At calm traffic rates (< 15 lines/s) keep the bottom bar continuously pinned
-        # after each log line; under heavy bursts throttle redraws to prevent flicker.
         needs_repin = self._share_tty and not self._visible and rate_lps < 15.0
         if not force and not needs_repin and (now - self._last_refresh) < self._refresh_interval_s:
             return
@@ -177,6 +221,9 @@ class LiveHUD:
             audio_mode=self._audio_mode,
             profile=self._profile,
             last_metric_ms=last_metric_ms,
+            history=tuple(history),
+            muted=muted,
+            volume=volume,
         )
         self._draw(snapshot)
 

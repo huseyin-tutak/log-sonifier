@@ -10,7 +10,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from log_sonifier.player import AudioMixer, AudioPlayer, write_wav_timeline
+from log_sonifier.player import (
+    AudioMixer,
+    AudioPlayer,
+    StreamingWavWriter,
+    list_audio_devices,
+    write_wav_timeline,
+)
 from log_sonifier.rules import PRIORITY_ERROR, PRIORITY_NORMAL, SoundEvent
 from log_sonifier.synth import DEFAULT_SAMPLE_RATE, synthesize_tone
 
@@ -133,12 +139,12 @@ class TestAudioPlayer:
         assert player.synthesized_events == 2
 
         with wave.open(str(wav_path), "rb") as wf:
-            assert wf.getnchannels() == 1
+            assert wf.getnchannels() == 2
             assert wf.getsampwidth() == 2
             assert wf.getframerate() == 22050
             frames = wf.readframes(wf.getnframes())
             samples = np.frombuffer(frames, dtype="<i2")
-            assert samples.size >= int(22050 * 0.24)
+            assert samples.size >= int(22050 * 0.24) * 2
             assert int(np.max(np.abs(samples))) > 500
 
     def test_write_wav_timeline_handles_empty_clips(self, tmp_path: Path) -> None:
@@ -161,3 +167,67 @@ class TestAudioPlayer:
             assert samples.size > 0
             assert int(np.max(samples)) <= 32767
             assert int(np.min(samples)) >= -32767
+
+    def test_stereo_mixer_pans_channels_and_stays_bounded(self) -> None:
+        mixer = AudioMixer(max_voices=4, channels=2)
+        mixer.add(np.full(50, 0.6, dtype=np.float32), pan=-1.0)
+        chunk = mixer.read(50)
+        assert chunk.shape == (50, 2)
+        assert float(np.mean(chunk[:, 0])) > 0.5
+        assert float(np.max(np.abs(chunk[:, 1]))) < 1e-5
+
+    def test_streaming_wav_writer_flushes_incrementally(self, tmp_path: Path) -> None:
+        out = tmp_path / "stream.wav"
+        writer = StreamingWavWriter(out, sample_rate=8000, channels=2)
+        clip = synthesize_tone(440.0, 50.0, gain=0.6, sample_rate=8000)
+        writer.add_clip(0.0, clip, pan=-0.5)
+        writer.add_clip(0.5, clip, pan=0.5)
+        writer.close()
+
+        with wave.open(str(out), "rb") as wf:
+            assert wf.getnchannels() == 2
+            assert wf.getnframes() >= int(8000 * 0.54)
+
+    def test_runtime_mute_volume_and_idle_alert(self) -> None:
+        now = 0.0
+
+        def clock() -> float:
+            return now
+
+        player = AudioPlayer(
+            volume=0.5,
+            enable_audio=False,
+            idle_alert_s=1.0,
+            clock=clock,
+        )
+        assert player.toggle_mute() is True
+        assert player.muted is True
+        assert player.toggle_mute() is False
+        assert player.adjust_volume(0.25) == pytest.approx(0.75)
+        assert player.adjust_volume(5.0) == pytest.approx(2.0)
+        assert player.adjust_volume(-5.0) == pytest.approx(0.0)
+
+        player._started_at = 0.0
+        player._last_activity_at = 0.0
+        now = 0.5
+        player._check_idle_alert()
+        assert player.idle_alerts_emitted == 0
+        now = 1.1
+        player._check_idle_alert()
+        assert player.idle_alerts_emitted == 1
+        # Activity resets idle alert timer.
+        player.notify_activity()
+        now = 1.5
+        player._check_idle_alert()
+        assert player.idle_alerts_emitted == 1
+
+    def test_list_audio_devices_handles_backend_errors(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import sounddevice as sd
+
+        def _broken() -> None:
+            raise RuntimeError("PortAudio broken")
+
+        monkeypatch.setattr(sd, "query_devices", _broken)
+        assert list_audio_devices() == []

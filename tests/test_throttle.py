@@ -6,6 +6,7 @@ import pytest
 
 from log_sonifier.rules import (
     PRIORITY_ERROR,
+    PRIORITY_INCIDENT,
     PRIORITY_NORMAL,
     PRIORITY_WARN,
     SoundEvent,
@@ -181,3 +182,38 @@ class TestEventThrottler:
     def test_invalid_config_raises(self, kwargs: dict[str, float]) -> None:
         with pytest.raises(ValueError):
             EventThrottler(**kwargs)  # type: ignore[arg-type]
+
+    def test_error_storm_escalates_to_incident_chord(self) -> None:
+        clock = _FakeClock()
+        throttler = EventThrottler(
+            max_events_per_sec=5.0,
+            error_min_interval_s=0.1,
+            error_escalation_threshold=4,
+            error_escalation_window_s=2.0,
+            clock=clock,
+        )
+
+        emitted: list[SoundEvent] = []
+        for _ in range(5):
+            out = throttler.process(_error_event())
+            if out is not None:
+                emitted.append(out)
+            clock.advance(0.15)
+
+        assert emitted[0].kind == "error"
+        assert emitted[-1].kind == "incident"
+        assert emitted[-1].priority == PRIORITY_INCIDENT
+        assert emitted[-1].pitch_hz < _error_event().pitch_hz
+        assert throttler.stats.incident_emitted >= 1
+
+    def test_rate_history_tracks_per_second_buckets(self) -> None:
+        clock = _FakeClock(start=10.0)
+        throttler = EventThrottler(max_events_per_sec=10.0, clock=clock)
+        for _ in range(3):
+            throttler.process(_normal_event())
+        clock.advance(1.0)
+        for _ in range(7):
+            throttler.process(_normal_event())
+
+        hist = throttler.rate_history(buckets=3)
+        assert hist == [0, 3, 7]

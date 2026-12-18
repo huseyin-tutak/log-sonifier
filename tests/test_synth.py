@@ -9,10 +9,16 @@ from log_sonifier.rules import RuleMatcher, SoundEvent
 from log_sonifier.synth import (
     ADSR,
     DEFAULT_SAMPLE_RATE,
+    apply_ambient_reverb,
+    clear_synth_cache,
     generate_adsr_envelope,
     generate_sine_wave,
+    generate_square_wave,
     generate_triangle_wave,
+    pan_mono_to_stereo,
+    quantize_frequency,
     soft_limit,
+    synth_cache_info,
     synthesize_chord,
     synthesize_event,
     synthesize_tone,
@@ -223,3 +229,54 @@ class TestSynthesizers:
         assert float(np.min(limited)) >= -1.0
         assert float(np.max(limited)) <= 1.0
         assert limited[0] < limited[1] < limited[2] < limited[3] < limited[4]
+
+    def test_square_wave_bounds_and_higher_rms_than_sine(self) -> None:
+        sq = generate_square_wave(220.0, 100.0)
+        sine = generate_sine_wave(220.0, 100.0)
+        assert sq.dtype == np.float32
+        assert float(np.min(sq)) >= -1.0
+        assert float(np.max(sq)) <= 1.0
+        sq_rms = float(np.sqrt(np.mean(sq.astype(np.float64) ** 2)))
+        sine_rms = float(np.sqrt(np.mean(sine.astype(np.float64) ** 2)))
+        assert sq_rms > sine_rms
+
+    def test_quantize_frequency_snaps_to_scale(self) -> None:
+        assert quantize_frequency(451.23, "none") == pytest.approx(451.23)
+        # 451 Hz is between A4 (440, in C pentatonic) and C5 (523.25)
+        assert quantize_frequency(451.0, "pentatonic") == pytest.approx(440.0, abs=0.5)
+        # 493.88 Hz (B4) is NOT in C pentatonic; nearest pentatonic note is C5 (523.25)
+        assert quantize_frequency(493.88, "pentatonic") == pytest.approx(523.25, abs=0.5)
+        with pytest.raises(ValueError):
+            quantize_frequency(440.0, "dorian")  # type: ignore[arg-type]
+
+    def test_ambient_reverb_adds_tail_and_stays_bounded(self) -> None:
+        dry = synthesize_tone(440.0, 60.0, gain=0.8)
+        wet = apply_ambient_reverb(dry, amount=0.5)
+        assert wet.size > dry.size
+        assert float(np.min(wet)) >= -1.0
+        assert float(np.max(wet)) <= 1.0
+        assert abs(float(wet[-1])) < 1e-4
+
+    def test_pan_mono_to_stereo_left_center_right(self) -> None:
+        mono = generate_sine_wave(440.0, 50.0)
+        left = pan_mono_to_stereo(mono, pan=-1.0)
+        center = pan_mono_to_stereo(mono, pan=0.0)
+        right = pan_mono_to_stereo(mono, pan=1.0)
+
+        assert left.shape == (mono.size, 2)
+        assert float(np.max(np.abs(left[:, 0]))) > 0.9
+        assert float(np.max(np.abs(left[:, 1]))) < 1e-5
+        assert float(np.max(np.abs(right[:, 0]))) < 1e-5
+        assert float(np.max(np.abs(right[:, 1]))) > 0.9
+        assert float(np.max(np.abs(center[:, 0]))) == pytest.approx(
+            float(np.max(np.abs(center[:, 1]))), abs=1e-5
+        )
+
+    def test_synthesize_event_uses_lru_cache(self) -> None:
+        clear_synth_cache()
+        ev = SoundEvent("normal", 523.25, 35.0, 0.12)
+        first = synthesize_event(ev, master_volume=0.6, scale="pentatonic", reverb=0.2)
+        second = synthesize_event(ev, master_volume=0.6, scale="pentatonic", reverb=0.2)
+        assert first is second
+        info = synth_cache_info()
+        assert info.hits >= 1  # type: ignore[attr-defined]

@@ -1,4 +1,4 @@
-"""Non-blocking background audio mixer, sounddevice output, and WAV recorder."""
+"""Non-blocking stereo audio mixer, sounddevice output, streaming WAV, and idle monitor."""
 
 from __future__ import annotations
 
@@ -15,10 +15,12 @@ from typing import Protocol, TextIO
 import numpy as np
 from numpy.typing import NDArray
 
-from log_sonifier.rules import PRIORITY_ERROR, SoundEvent
+from log_sonifier.rules import PRIORITY_ERROR, PRIORITY_WARN, SoundEvent
 from log_sonifier.synth import (
     DEFAULT_SAMPLE_RATE,
     Float32Array,
+    ScaleName,
+    pan_mono_to_stereo,
     soft_limit,
     synthesize_event,
 )
@@ -37,13 +39,43 @@ class _ActiveVoice:
     offset: int = 0
 
 
-class AudioMixer:
-    """Thread-safe polyphonic float32 mixer with soft-limiting and priority voice stealing."""
+def list_audio_devices() -> list[dict[str, object]]:
+    """Return available output audio devices from ``sounddevice`` (empty if unavailable)."""
+    try:
+        import sounddevice as sd
 
-    def __init__(self, *, max_voices: int = 16) -> None:
+        raw_devices = sd.query_devices()
+        default_out = sd.default.device[1] if isinstance(sd.default.device, (list, tuple)) else None
+    except Exception:
+        return []
+
+    outputs: list[dict[str, object]] = []
+    for idx, dev in enumerate(raw_devices):
+        max_out = int(dev.get("max_output_channels", 0))
+        if max_out <= 0:
+            continue
+        outputs.append(
+            {
+                "id": idx,
+                "name": str(dev.get("name", f"Device {idx}")),
+                "channels": max_out,
+                "default_samplerate": float(dev.get("default_samplerate", DEFAULT_SAMPLE_RATE)),
+                "is_default": idx == default_out,
+            }
+        )
+    return outputs
+
+
+class AudioMixer:
+    """Thread-safe polyphonic float32 mixer supporting mono (1ch) or stereo (2ch) output."""
+
+    def __init__(self, *, max_voices: int = 16, channels: int = 1) -> None:
         if max_voices <= 0:
             raise ValueError(f"max_voices must be positive, got {max_voices}")
+        if channels not in (1, 2):
+            raise ValueError(f"channels must be 1 or 2, got {channels}")
         self.max_voices = max_voices
+        self.channels = channels
         self._voices: list[_ActiveVoice] = []
         self._lock = threading.Lock()
 
@@ -52,11 +84,22 @@ class AudioMixer:
         with self._lock:
             return len(self._voices)
 
-    def add(self, samples: Float32Array, *, priority: int = 0) -> None:
-        """Add a mono ``float32`` buffer to the active voice pool."""
+    def add(
+        self,
+        samples: Float32Array,
+        *,
+        priority: int = 0,
+        pan: float = 0.0,
+    ) -> None:
+        """Add a mono or stereo ``float32`` buffer to the active voice pool."""
         if samples.size == 0:
             return
-        buf = np.asarray(samples, dtype=np.float32)
+        arr = np.asarray(samples, dtype=np.float32)
+        if self.channels == 2:
+            buf = pan_mono_to_stereo(arr, pan=pan) if arr.ndim == 1 else arr
+        else:
+            buf = arr.mean(axis=1).astype(np.float32) if arr.ndim == 2 else arr
+
         with self._lock:
             if len(self._voices) >= self.max_voices:
                 # Evict lowest-priority (oldest on ties) voice when incoming has >= priority.
@@ -71,23 +114,30 @@ class AudioMixer:
             self._voices.append(_ActiveVoice(samples=buf, priority=priority))
 
     def read(self, frames: int) -> Float32Array:
-        """Render and advance ``frames`` mono samples in ``[-1.0, 1.0]``."""
+        """Render and advance ``frames`` samples in ``[-1.0, 1.0]``."""
         if frames <= 0:
-            return np.empty(0, dtype=np.float32)
+            return (
+                np.empty((0, 2), dtype=np.float32)
+                if self.channels == 2
+                else np.empty(0, dtype=np.float32)
+            )
 
-        mix = np.zeros(frames, dtype=np.float64)
+        mix: NDArray[np.float64] = (
+            np.zeros((frames, 2), dtype=np.float64)
+            if self.channels == 2
+            else np.zeros(frames, dtype=np.float64)
+        )
         with self._lock:
             remaining: list[_ActiveVoice] = []
             for voice in self._voices:
-                avail = voice.samples.size - voice.offset
+                total_len = voice.samples.shape[0]
+                avail = total_len - voice.offset
                 if avail <= 0:
                     continue
                 n = min(frames, avail)
-                mix[:n] += voice.samples[voice.offset : voice.offset + n].astype(
-                    np.float64
-                )
+                mix[:n] += voice.samples[voice.offset : voice.offset + n].astype(np.float64)
                 voice.offset += n
-                if voice.offset < voice.samples.size:
+                if voice.offset < total_len:
                     remaining.append(voice)
             self._voices = remaining
 
@@ -98,54 +148,161 @@ class AudioMixer:
             self._voices.clear()
 
 
+class StreamingWavWriter:
+    """Bounded-memory streaming 16-bit PCM WAV writer for long-running sessions.
+
+    Overlays timestamped clips onto a sliding tail buffer and flushes completed frames
+    incrementally to disk so RAM stays O(longest clip) even over multi-hour recordings.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        sample_rate: int = DEFAULT_SAMPLE_RATE,
+        channels: int = 2,
+    ) -> None:
+        if channels not in (1, 2):
+            raise ValueError(f"channels must be 1 or 2, got {channels}")
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.sample_rate = sample_rate
+        self.channels = channels
+        self._wav = wave.open(str(self.path), "wb")
+        self._wav.setnchannels(channels)
+        self._wav.setsampwidth(2)
+        self._wav.setframerate(sample_rate)
+
+        self._cursor: int = 0
+        self._buffer: NDArray[np.float64] = (
+            np.zeros((0, channels), dtype=np.float64)
+            if channels == 2
+            else np.zeros(0, dtype=np.float64)
+        )
+        self._closed: bool = False
+        self._lock = threading.Lock()
+
+    def _write_chunk(self, arr: NDArray[np.float64]) -> None:
+        if arr.shape[0] == 0:
+            return
+        limited = soft_limit(arr.astype(np.float32))
+        pcm = np.round(np.clip(limited, -1.0, 1.0) * 32767.0).astype("<i2")
+        self._wav.writeframes(pcm.tobytes())
+
+    def _flush_up_to(self, target_sample: int) -> None:
+        if target_sample <= self._cursor:
+            return
+        advance = target_sample - self._cursor
+        buf_len = self._buffer.shape[0]
+
+        if advance <= buf_len:
+            self._write_chunk(self._buffer[:advance])
+            self._buffer = self._buffer[advance:].copy()
+        else:
+            if buf_len > 0:
+                self._write_chunk(self._buffer)
+            silence_frames = advance - buf_len
+            # Write silence in bounded chunks to avoid large transient allocations.
+            chunk_size = self.sample_rate
+            while silence_frames > 0:
+                n = min(silence_frames, chunk_size)
+                zeros = np.zeros(n * self.channels, dtype="<i2")
+                self._wav.writeframes(zeros.tobytes())
+                silence_frames -= n
+            self._buffer = (
+                np.zeros((0, self.channels), dtype=np.float64)
+                if self.channels == 2
+                else np.zeros(0, dtype=np.float64)
+            )
+        self._cursor = target_sample
+
+    def add_clip(self, offset_s: float, clip: Float32Array, *, pan: float = 0.0) -> None:
+        """Overlay a clip at ``offset_s`` seconds and flush earlier completed frames to disk."""
+        if clip.size == 0:
+            return
+        arr = np.asarray(clip, dtype=np.float32)
+        if self.channels == 2:
+            prepared = pan_mono_to_stereo(arr, pan=pan) if arr.ndim == 1 else arr
+        else:
+            prepared = arr.mean(axis=1).astype(np.float32) if arr.ndim == 2 else arr
+
+        with self._lock:
+            if self._closed:
+                return
+            start_idx = max(self._cursor, int(round(max(0.0, offset_s) * self.sample_rate)))
+            if start_idx > self._cursor:
+                self._flush_up_to(start_idx)
+
+            rel_start = start_idx - self._cursor
+            needed_len = rel_start + prepared.shape[0]
+            if needed_len > self._buffer.shape[0]:
+                pad = needed_len - self._buffer.shape[0]
+                extension = (
+                    np.zeros((pad, self.channels), dtype=np.float64)
+                    if self.channels == 2
+                    else np.zeros(pad, dtype=np.float64)
+                )
+                self._buffer = np.concatenate((self._buffer, extension), axis=0)
+
+            self._buffer[rel_start:needed_len] += prepared.astype(np.float64)
+
+    def close(self) -> Path:
+        """Flush remaining tail audio and close the WAV file."""
+        with self._lock:
+            if not self._closed:
+                if self._buffer.shape[0] > 0:
+                    self._write_chunk(self._buffer)
+                    self._cursor += self._buffer.shape[0]
+                    self._buffer = (
+                        np.zeros((0, self.channels), dtype=np.float64)
+                        if self.channels == 2
+                        else np.zeros(0, dtype=np.float64)
+                    )
+                self._wav.close()
+                self._closed = True
+        return self.path
+
+
 def write_wav_timeline(
     path: str | Path,
     recorded_clips: list[tuple[float, Float32Array]],
     *,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
+    channels: int = 1,
 ) -> Path:
-    """Mix timestamped mono ``float32`` clips onto a timeline and write 16-bit PCM WAV."""
-    out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    if not recorded_clips:
-        pcm = np.zeros(0, dtype=np.int16)
-    else:
-        total_samples = 0
-        placements: list[tuple[int, Float32Array]] = []
-        for offset_s, clip in recorded_clips:
-            if clip.size == 0:
-                continue
-            start_idx = max(0, int(round(offset_s * sample_rate)))
-            end_idx = start_idx + clip.size
-            if end_idx > total_samples:
-                total_samples = end_idx
-            placements.append((start_idx, clip))
-
-        timeline = np.zeros(total_samples, dtype=np.float64)
-        for start_idx, clip in placements:
-            end_idx = start_idx + clip.size
-            timeline[start_idx:end_idx] += clip.astype(np.float64)
-
-        limited = soft_limit(timeline.astype(np.float32))
-        pcm = np.round(np.clip(limited, -1.0, 1.0) * 32767.0).astype("<i2")
-
-    with wave.open(str(out_path), "wb") as wav_file:
-        wav_file.setnchannels(1)
-        wav_file.setsampwidth(2)  # 16-bit signed PCM
-        wav_file.setframerate(sample_rate)
-        wav_file.writeframes(pcm.tobytes())
-
+    """Mix timestamped mono or stereo ``float32`` clips onto a timeline and write 16-bit PCM WAV."""
+    ordered = sorted(recorded_clips, key=lambda item: item[0])
+    writer = StreamingWavWriter(path, sample_rate=sample_rate, channels=channels)
+    try:
+        for offset_s, clip in ordered:
+            writer.add_clip(offset_s, clip)
+    finally:
+        out_path = writer.close()
     return out_path
 
 
+def _build_idle_alert_event() -> SoundEvent:
+    """Soft, unmistakable two-note ambient chime when log flow stalls."""
+    return SoundEvent(
+        kind="idle",
+        pitch_hz=392.0,  # G4
+        chord_pitches_hz=(587.33,),  # D5 open fifth
+        duration_ms=280.0,
+        gain=0.32,
+        waveform="sine",
+        priority=PRIORITY_WARN,
+        pan=0.0,
+    )
+
+
 class AudioPlayer:
-    """Non-blocking audio worker that synthesizes and plays events on a background thread.
+    """Non-blocking stereo audio worker with streaming WAV recording and idle detection.
 
     - ``submit(event)`` never blocks the caller thread.
     - When the internal queue is full, high-priority ERROR events evict an older queued item.
     - Headless / missing audio device environments degrade gracefully without raising.
-    - Optional ``record_path`` exports a clean 16-bit PCM WAV even when live audio is disabled.
+    - Optional ``record_path`` streams 16-bit PCM WAV directly to disk with O(1) RAM.
+    - Optional ``idle_alert_s`` plays a gentle reminder if log activity stalls.
     """
 
     def __init__(
@@ -153,9 +310,14 @@ class AudioPlayer:
         *,
         volume: float = 0.6,
         sample_rate: int = DEFAULT_SAMPLE_RATE,
+        channels: int = 2,
         blocksize: int = 1024,
         queue_size: int = 64,
         max_voices: int = 16,
+        device: int | str | None = None,
+        scale: ScaleName = "none",
+        reverb: float = 0.2,
+        idle_alert_s: float | None = None,
         record_path: str | Path | None = None,
         enable_audio: bool = True,
         err_stream: TextIO | None = None,
@@ -165,41 +327,93 @@ class AudioPlayer:
             raise ValueError(f"volume must be non-negative, got {volume}")
         if sample_rate <= 0:
             raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+        if channels not in (1, 2):
+            raise ValueError(f"channels must be 1 or 2, got {channels}")
         if queue_size <= 0:
             raise ValueError(f"queue_size must be positive, got {queue_size}")
+        if not (0.0 <= reverb <= 1.0):
+            raise ValueError(f"reverb must be in [0.0, 1.0], got {reverb}")
+        if idle_alert_s is not None and idle_alert_s <= 0:
+            raise ValueError(f"idle_alert_s must be positive, got {idle_alert_s}")
 
-        self.volume = float(volume)
+        self._volume = float(volume)
+        self._muted = False
+        self._state_lock = threading.Lock()
         self.sample_rate = sample_rate
+        self.channels = channels
         self.blocksize = blocksize
+        self.device = device
+        self.scale: ScaleName = scale
+        self.reverb = float(reverb)
+        self.idle_alert_s = idle_alert_s
         self.record_path = Path(record_path) if record_path is not None else None
         self.enable_audio = enable_audio
         self._err_stream = err_stream if err_stream is not None else sys.stderr
         self._clock = clock
 
-        self.mixer = AudioMixer(max_voices=max_voices)
+        self.mixer = AudioMixer(max_voices=max_voices, channels=channels)
         self._queue: queue.Queue[tuple[float, SoundEvent] | None] = queue.Queue(
             maxsize=queue_size
         )
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
         self._stream: _AudioStream | None = None
+        self._wav_writer: StreamingWavWriter | None = None
 
         self._started_at: float | None = None
-        self._recorded_clips: list[tuple[float, Float32Array]] = []
-        self._record_lock = threading.Lock()
+        self._last_activity_at: float | None = None
+        self._last_idle_alert_at: float | None = None
 
         self.audio_available: bool = False
         self.audio_error: str | None = None
         self.dropped_events: int = 0
         self.synthesized_events: int = 0
+        self.idle_alerts_emitted: int = 0
+
+    @property
+    def volume(self) -> float:
+        with self._state_lock:
+            return self._volume
+
+    @property
+    def muted(self) -> bool:
+        with self._state_lock:
+            return self._muted
+
+    def toggle_mute(self) -> bool:
+        """Toggle mute state at runtime and return the new state."""
+        with self._state_lock:
+            self._muted = not self._muted
+            return self._muted
+
+    def adjust_volume(self, delta: float) -> float:
+        """Adjust master volume safely within ``[0.0, 2.0]`` and return the new value."""
+        with self._state_lock:
+            self._volume = round(min(2.0, max(0.0, self._volume + delta)), 2)
+            return self._volume
+
+    def notify_activity(self) -> None:
+        """Reset the idle dead-man's timer when any log line arrives."""
+        now = self._clock()
+        self._last_activity_at = now
+        self._last_idle_alert_at = None
 
     def start(self) -> None:
-        """Start the background synthesis thread and open the sounddevice stream if enabled."""
+        """Start the background synthesis thread, WAV stream, and sounddevice output."""
         if self._worker is not None and self._worker.is_alive():
             return
 
         self._stop_event.clear()
-        self._started_at = self._clock()
+        now = self._clock()
+        self._started_at = now
+        self._last_activity_at = now
+
+        if self.record_path is not None:
+            self._wav_writer = StreamingWavWriter(
+                self.record_path,
+                sample_rate=self.sample_rate,
+                channels=self.channels,
+            )
 
         if self.enable_audio:
             self._open_audio_stream()
@@ -218,20 +432,27 @@ class AudioPlayer:
             self._handle_audio_init_error(f"sounddevice import failed: {exc}")
             return
 
+        channels = self.channels
+
         def _callback(
             outdata: NDArray[np.float32],
             frames: int,
             _time_info: object,
             _status: object,
         ) -> None:
-            outdata[:, 0] = self.mixer.read(frames)
+            rendered = self.mixer.read(frames)
+            if channels == 2:
+                outdata[:, :] = rendered
+            else:
+                outdata[:, 0] = rendered
 
         try:
             stream: _AudioStream = sd.OutputStream(
                 samplerate=self.sample_rate,
-                channels=1,
+                channels=channels,
                 dtype="float32",
                 blocksize=self.blocksize,
+                device=self.device,
                 callback=_callback,
             )
             stream.start()
@@ -257,6 +478,8 @@ class AudioPlayer:
         now = self._clock()
         if self._started_at is None:
             self._started_at = now
+        self._last_activity_at = now
+        self._last_idle_alert_at = None
         offset_s = max(0.0, now - self._started_at)
         item = (offset_s, event)
 
@@ -265,7 +488,6 @@ class AudioPlayer:
             return True
         except queue.Full:
             if event.priority >= PRIORITY_ERROR:
-                # Evict one older queued item so ERROR alerts preempt normal backlog.
                 try:
                     self._queue.get_nowait()
                     self._queue.task_done()
@@ -282,6 +504,38 @@ class AudioPlayer:
             self.dropped_events += 1
             return False
 
+    def _emit_synthesized(self, offset_s: float, event: SoundEvent) -> None:
+        with self._state_lock:
+            eff_volume = 0.0 if self._muted else self._volume
+
+        samples = synthesize_event(
+            event,
+            master_volume=eff_volume,
+            sample_rate=self.sample_rate,
+            scale=self.scale,
+            reverb=self.reverb,
+        )
+        self.synthesized_events += 1
+        if self.audio_available and eff_volume > 0.0:
+            self.mixer.add(samples, priority=event.priority, pan=event.pan)
+        if self._wav_writer is not None:
+            self._wav_writer.add_clip(offset_s, samples, pan=event.pan)
+
+    def _check_idle_alert(self) -> None:
+        if self.idle_alert_s is None or self._last_activity_at is None:
+            return
+        now = self._clock()
+        reference = (
+            self._last_idle_alert_at
+            if self._last_idle_alert_at is not None
+            else self._last_activity_at
+        )
+        if (now - reference) >= self.idle_alert_s:
+            self._last_idle_alert_at = now
+            self.idle_alerts_emitted += 1
+            offset_s = max(0.0, now - (self._started_at or now))
+            self._emit_synthesized(offset_s, _build_idle_alert_event())
+
     def _run_worker(self) -> None:
         while True:
             try:
@@ -289,6 +543,7 @@ class AudioPlayer:
             except queue.Empty:
                 if self._stop_event.is_set():
                     break
+                self._check_idle_alert()
                 continue
 
             if item is None:
@@ -297,17 +552,7 @@ class AudioPlayer:
 
             offset_s, event = item
             try:
-                samples = synthesize_event(
-                    event,
-                    master_volume=self.volume,
-                    sample_rate=self.sample_rate,
-                )
-                self.synthesized_events += 1
-                if self.audio_available:
-                    self.mixer.add(samples, priority=event.priority)
-                if self.record_path is not None:
-                    with self._record_lock:
-                        self._recorded_clips.append((offset_s, samples))
+                self._emit_synthesized(offset_s, event)
             finally:
                 self._queue.task_done()
 
@@ -316,7 +561,6 @@ class AudioPlayer:
         worker = self._worker
         if worker is not None:
             if drain:
-                # Signal graceful exit after queued items finish processing.
                 try:
                     self._queue.put_nowait(None)
                 except queue.Full:
@@ -342,14 +586,10 @@ class AudioPlayer:
             self._stream = None
             self.audio_available = False
 
-        if self.record_path is not None:
-            with self._record_lock:
-                clips = list(self._recorded_clips)
-            return write_wav_timeline(
-                self.record_path,
-                clips,
-                sample_rate=self.sample_rate,
-            )
+        if self._wav_writer is not None:
+            out_path = self._wav_writer.close()
+            self._wav_writer = None
+            return out_path
 
         return None
 

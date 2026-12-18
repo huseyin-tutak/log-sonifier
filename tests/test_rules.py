@@ -11,12 +11,15 @@ from log_sonifier.rules import (
     PRIORITY_ERROR,
     PRIORITY_NORMAL,
     PRIORITY_WARN,
+    VALID_PROFILES,
     MetricPitchMapping,
     Rule,
     RuleMatcher,
     SoundEvent,
     default_rules,
+    discover_config_path,
     load_rules_from_toml,
+    service_to_pan,
 )
 
 
@@ -324,3 +327,127 @@ scale = "linear"
         assert ev is not None
         assert ev.metric_value == 50.0
         assert ev.pitch_hz == pytest.approx(450.0)
+
+
+class TestV2RulesAndStructuredParsing:
+    @pytest.mark.parametrize("profile", VALID_PROFILES)
+    def test_all_builtin_profiles_match_basic_events(self, profile: str) -> None:
+        matcher = RuleMatcher(profile=profile)
+        err = matcher.match("ERROR failure occurred")
+        warn = matcher.match("WARN retry needed")
+        norm = matcher.match("INFO regular activity")
+        assert err is not None and err.kind == "error"
+        assert warn is not None and warn.kind == "warn"
+        assert norm is not None and norm.kind == "normal"
+
+    def test_build_and_http_and_retro_profiles(self) -> None:
+        build_matcher = RuleMatcher(profile="build")
+        passed = build_matcher.match("tests/test_api.py PASSED")
+        failed = build_matcher.match("tests/test_api.py FAILED AssertionError")
+        assert passed is not None and passed.kind == "success"
+        assert failed is not None and failed.kind == "error"
+
+        http_matcher = RuleMatcher(profile="http")
+        e502 = http_matcher.match('127.0.0.1 "GET /api HTTP/1.1" 502 120')
+        w404 = http_matcher.match('127.0.0.1 "GET /missing HTTP/1.1" 404 42')
+        assert e502 is not None and e502.kind == "error"
+        assert w404 is not None and w404.kind == "warn"
+
+        retro_matcher = RuleMatcher(profile="retro")
+        retro_err = retro_matcher.match("ERROR boss defeated you")
+        assert retro_err is not None and retro_err.waveform == "square"
+
+    def test_json_and_logfmt_structured_parsing(self) -> None:
+        matcher = RuleMatcher(profile="ambient")
+        json_err = matcher.match(
+            '{"level":"error","service":"payments","latency_ms":420,"msg":"timeout"}'
+        )
+        assert json_err is not None
+        assert json_err.kind == "error"
+        assert json_err.pan == service_to_pan("payments")
+
+        json_info = matcher.match(
+            '{"level":"info","service":"auth","latency_ms":450,"status":200}'
+        )
+        assert json_info is not None
+        assert json_info.kind == "normal"
+        assert json_info.metric_value == pytest.approx(450.0)
+        assert json_info.pan == service_to_pan("auth")
+
+        json_503 = matcher.match('{"status":503,"path":"/checkout"}')
+        assert json_503 is not None and json_503.kind == "error"
+
+        logfmt = matcher.match('ts=123 level=warn service=billing latency=300ms msg="slow"')
+        assert logfmt is not None
+        assert logfmt.kind == "warn"
+        assert logfmt.pan == service_to_pan("billing")
+
+    def test_ignore_patterns_and_toml_ignore_rules(self, tmp_path: Path) -> None:
+        matcher = RuleMatcher(profile="ambient", ignore_patterns=[r"/healthz", r"kube-probe"])
+        assert matcher.match("INFO GET /healthz 200 OK") is None
+        assert matcher.match("ERROR kube-probe failed") is None
+        assert matcher.match("INFO GET /orders 200 OK") is not None
+
+        toml_file = tmp_path / "ignore.toml"
+        toml_file.write_text(
+            """
+[[rules]]
+name = "skip_health"
+pattern = "/healthz"
+ignore = true
+
+[[rules]]
+name = "normal"
+pattern = "\\\\S"
+kind = "normal"
+pitch_hz = 440.0
+duration_ms = 30.0
+gain = 0.1
+""",
+            encoding="utf-8",
+        )
+        toml_matcher = RuleMatcher.from_toml(toml_file)
+        assert toml_matcher.match("GET /healthz 200") is None
+        assert toml_matcher.match("GET /api 200") is not None
+
+    def test_auto_discover_and_hot_reload(self, tmp_path: Path) -> None:
+        cfg = tmp_path / "log-sonifier.toml"
+        cfg.write_text(
+            """
+[[rules]]
+name = "normal"
+pattern = "\\\\S"
+kind = "normal"
+pitch_hz = 400.0
+duration_ms = 30.0
+gain = 0.1
+""",
+            encoding="utf-8",
+        )
+        assert discover_config_path(tmp_path) == cfg
+
+        matcher = RuleMatcher.from_toml(cfg)
+        ev1 = matcher.match("hello")
+        assert ev1 is not None and ev1.pitch_hz == 400.0
+        assert matcher.reload_if_changed() is False
+
+        # Modify file with a new pitch and bump mtime so hot-reload triggers cleanly.
+        cfg.write_text(
+            """
+[[rules]]
+name = "normal"
+pattern = "\\\\S"
+kind = "normal"
+pitch_hz = 660.0
+duration_ms = 30.0
+gain = 0.1
+""",
+            encoding="utf-8",
+        )
+        import os
+
+        st = cfg.stat()
+        os.utime(cfg, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+        assert matcher.reload_if_changed() is True
+        ev2 = matcher.match("hello")
+        assert ev2 is not None and ev2.pitch_hz == 660.0

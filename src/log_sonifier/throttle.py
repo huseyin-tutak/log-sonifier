@@ -1,4 +1,4 @@
-"""Priority-aware rate limiting and adaptive tempo control for log sound events."""
+"""Priority-aware rate limiting, error storm escalation, and adaptive tempo control."""
 
 from __future__ import annotations
 
@@ -7,7 +7,12 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from log_sonifier.rules import PRIORITY_ERROR, PRIORITY_NORMAL, SoundEvent
+from log_sonifier.rules import (
+    PRIORITY_ERROR,
+    PRIORITY_INCIDENT,
+    PRIORITY_NORMAL,
+    SoundEvent,
+)
 
 
 @dataclass(slots=True)
@@ -19,17 +24,19 @@ class ThrottleStats:
     total_dropped: int = 0
     error_seen: int = 0
     error_emitted: int = 0
+    incident_emitted: int = 0
     warn_seen: int = 0
     warn_emitted: int = 0
 
 
 class EventThrottler:
-    """Token-bucket rate limiter with ERROR preemption and high-rate tempo scaling.
+    """Token-bucket rate limiter with ERROR preemption, storm escalation, and tempo scaling.
 
     Under dense log bursts (e.g. 200-1000 lines/s), normal and warning events are
     rate-limited to ``max_events_per_sec`` to prevent acoustic clutter, while high-priority
     events (``priority >= PRIORITY_ERROR``) bypass normal token exhaustion so critical
-    alerts are still heard immediately.
+    alerts are still heard immediately. Sustained error storms automatically escalate into
+    a deeper ``"incident"`` alarm chord.
     """
 
     def __init__(
@@ -39,8 +46,11 @@ class EventThrottler:
         burst: float | None = None,
         error_min_interval_s: float = 0.08,
         error_cooldown_s: float = 0.15,
+        error_escalation_threshold: int = 5,
+        error_escalation_window_s: float = 2.0,
         tempo_boost: bool = True,
         rate_window_s: float = 1.0,
+        history_window_s: float = 16.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if max_events_per_sec <= 0:
@@ -54,6 +64,14 @@ class EventThrottler:
         if error_cooldown_s < 0:
             raise ValueError(
                 f"error_cooldown_s must be non-negative, got {error_cooldown_s}"
+            )
+        if error_escalation_threshold < 2:
+            raise ValueError(
+                f"error_escalation_threshold must be >= 2, got {error_escalation_threshold}"
+            )
+        if error_escalation_window_s <= 0:
+            raise ValueError(
+                f"error_escalation_window_s must be positive, got {error_escalation_window_s}"
             )
         if rate_window_s <= 0:
             raise ValueError(f"rate_window_s must be positive, got {rate_window_s}")
@@ -69,14 +87,19 @@ class EventThrottler:
 
         self.error_min_interval_s = float(error_min_interval_s)
         self.error_cooldown_s = float(error_cooldown_s)
+        self.error_escalation_threshold = int(error_escalation_threshold)
+        self.error_escalation_window_s = float(error_escalation_window_s)
         self.tempo_boost = tempo_boost
         self.rate_window_s = float(rate_window_s)
+        self.history_window_s = float(history_window_s)
         self._clock = clock
 
         self._tokens: float = self.capacity
         self._last_refill: float | None = None
         self._last_error_emit: float | None = None
         self._recent_arrivals: deque[float] = deque()
+        self._recent_errors: deque[float] = deque()
+        self._bucket_counts: dict[int, int] = {}
         self.stats = ThrottleStats()
 
     def _refill(self, now: float) -> None:
@@ -94,6 +117,14 @@ class EventThrottler:
         cutoff = now - self.rate_window_s
         while self._recent_arrivals and self._recent_arrivals[0] < cutoff:
             self._recent_arrivals.popleft()
+
+        sec_bucket = int(now)
+        self._bucket_counts[sec_bucket] = self._bucket_counts.get(sec_bucket, 0) + 1
+        min_bucket = sec_bucket - int(self.history_window_s) - 2
+        if len(self._bucket_counts) > int(self.history_window_s) + 8:
+            for key in [k for k in self._bucket_counts if k < min_bucket]:
+                del self._bucket_counts[key]
+
         return len(self._recent_arrivals) / self.rate_window_s
 
     @property
@@ -105,6 +136,16 @@ class EventThrottler:
             self._recent_arrivals.popleft()
         return len(self._recent_arrivals) / self.rate_window_s
 
+    def rate_history(self, buckets: int = 12) -> list[int]:
+        """Return per-second event counts for the last ``buckets`` seconds (oldest first)."""
+        if buckets <= 0:
+            return []
+        current_sec = int(self._clock())
+        return [
+            self._bucket_counts.get(sec, 0)
+            for sec in range(current_sec - buckets + 1, current_sec + 1)
+        ]
+
     def _apply_tempo_modulation(
         self, event: SoundEvent, rate_lps: float
     ) -> SoundEvent:
@@ -114,9 +155,7 @@ class EventThrottler:
         if rate_lps <= 12.0:
             return event
 
-        # Smoothly map 12..250+ lines/s into a [0.0, 1.0] intensity factor.
         intensity = min(1.0, (rate_lps - 12.0) / 238.0)
-        # Slightly shorten normal clicks (down to 65%) and nudge pitch up up to +3 semitones.
         duration_scale = 1.0 - (0.35 * intensity)
         pitch_scale = 2.0 ** ((3.0 * intensity) / 12.0)
         gain_scale = 1.0 - (0.25 * intensity)
@@ -129,6 +168,27 @@ class EventThrottler:
             waveform=event.waveform,
             priority=event.priority,
             chord_pitches_hz=event.chord_pitches_hz,
+            metric_value=event.metric_value,
+            pan=event.pan,
+        )
+
+    def _escalate_to_incident(self, event: SoundEvent) -> SoundEvent:
+        """Transform a repeated error storm event into a deeper, distinct incident chord."""
+        root = max(82.41, round(event.pitch_hz * 0.5, 2))
+        return SoundEvent(
+            kind="incident",
+            pitch_hz=root,
+            chord_pitches_hz=(
+                round(root * 1.1892, 2),
+                round(root * 1.4983, 2),
+                round(root * 2.0, 2),
+            ),
+            duration_ms=max(event.duration_ms, 340.0),
+            gain=min(0.65, round(event.gain * 1.25, 4)),
+            waveform=event.waveform,
+            priority=PRIORITY_INCIDENT,
+            metric_value=event.metric_value,
+            pan=0.0,
         )
 
     def process(self, event: SoundEvent) -> SoundEvent | None:
@@ -145,22 +205,29 @@ class EventThrottler:
         elif is_warn:
             self.stats.warn_seen += 1
 
-        # High-priority ERROR events preempt token exhaustion so they are never drowned
-        # by normal log floods, while still applying a brief minimum spacing against error storms.
         if is_error:
+            self._recent_errors.append(now)
+            err_cutoff = now - self.error_escalation_window_s
+            while self._recent_errors and self._recent_errors[0] < err_cutoff:
+                self._recent_errors.popleft()
+
             if (
                 self._last_error_emit is not None
                 and (now - self._last_error_emit) < self.error_min_interval_s
             ):
                 self.stats.total_dropped += 1
                 return None
+
             self._last_error_emit = now
             self._tokens = max(0.0, self._tokens - 1.0)
             self.stats.total_emitted += 1
             self.stats.error_emitted += 1
+
+            if len(self._recent_errors) >= self.error_escalation_threshold:
+                self.stats.incident_emitted += 1
+                return self._escalate_to_incident(event)
             return event
 
-        # Briefly suppress normal clicks right after an error chord so the alert remains clear.
         if (
             event.priority <= PRIORITY_NORMAL
             and self._last_error_emit is not None

@@ -1,13 +1,17 @@
 """Procedural ambient audio synthesis using NumPy.
 
-All waveforms are generated in-memory with smooth ADSR envelopes and guaranteed
-to stay within ``[-1.0, 1.0]`` as ``float32`` mono buffers (no external audio files).
+All waveforms are generated in-memory with smooth ADSR envelopes, optional musical
+scale quantization, subtle ambient reverb, and equal-power stereo panning—guaranteed
+to stay within ``[-1.0, 1.0]`` as ``float32`` buffers (no external audio files).
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
+from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -17,6 +21,15 @@ from log_sonifier.rules import SoundEvent, Waveform
 DEFAULT_SAMPLE_RATE = 44100
 
 Float32Array = NDArray[np.float32]
+ScaleName = Literal["none", "chromatic", "pentatonic", "minor"]
+
+# Semitone offsets within an octave (C = 0) for musical scale quantization.
+SCALE_INTERVALS: dict[str, tuple[int, ...]] = {
+    "chromatic": tuple(range(12)),
+    "pentatonic": (0, 2, 4, 7, 9),  # C major / A minor pentatonic
+    "minor": (0, 2, 3, 5, 7, 8, 10),  # Natural minor (Aeolian)
+}
+VALID_SCALES: frozenset[str] = frozenset({"none", *SCALE_INTERVALS.keys()})
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,11 +63,44 @@ class ADSR:
 
 DEFAULT_ENVELOPES: dict[str, ADSR] = {
     "normal": ADSR(attack_ms=3.0, decay_ms=10.0, sustain_level=0.15, release_ms=18.0),
+    "success": ADSR(attack_ms=6.0, decay_ms=30.0, sustain_level=0.45, release_ms=70.0),
     "warn": ADSR(attack_ms=8.0, decay_ms=30.0, sustain_level=0.45, release_ms=55.0),
     "error": ADSR(attack_ms=12.0, decay_ms=55.0, sustain_level=0.55, release_ms=120.0),
+    "incident": ADSR(attack_ms=15.0, decay_ms=80.0, sustain_level=0.65, release_ms=180.0),
+    "idle": ADSR(attack_ms=18.0, decay_ms=45.0, sustain_level=0.40, release_ms=110.0),
 }
 
 _FALLBACK_ENVELOPE = ADSR(attack_ms=8.0, decay_ms=25.0, sustain_level=0.45, release_ms=45.0)
+
+
+def quantize_frequency(freq_hz: float, scale: ScaleName = "none") -> float:
+    """Snap ``freq_hz`` to the nearest note in the requested musical scale.
+
+    Returns ``freq_hz`` unchanged when ``scale == "none"``.
+    """
+    if freq_hz <= 0:
+        raise ValueError(f"freq_hz must be positive, got {freq_hz}")
+    if scale not in VALID_SCALES:
+        raise ValueError(f"Unknown scale {scale!r}. Expected one of {sorted(VALID_SCALES)}.")
+    if scale == "none":
+        return float(freq_hz)
+
+    midi = 69.0 + 12.0 * math.log2(freq_hz / 440.0)
+    allowed = SCALE_INTERVALS[scale]
+    base_octave = int(math.floor(midi / 12.0))
+
+    best_midi = midi
+    best_dist = float("inf")
+    for octave in (base_octave - 1, base_octave, base_octave + 1):
+        for degree in allowed:
+            candidate = float(octave * 12 + degree)
+            dist = abs(candidate - midi)
+            if dist < best_dist:
+                best_dist = dist
+                best_midi = candidate
+
+    snapped = 440.0 * (2.0 ** ((best_midi - 69.0) / 12.0))
+    return round(snapped, 2)
 
 
 def _validate_signal_params(
@@ -107,6 +153,26 @@ def generate_triangle_wave(
     return wave.astype(np.float32)
 
 
+def generate_square_wave(
+    freq_hz: float,
+    duration_ms: float,
+    *,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    phase: float = 0.0,
+) -> Float32Array:
+    """Generate a soft-edged retro square wave in ``[-1.0, 1.0]``.
+
+    Uses ``tanh(6 * sin(...))`` to keep the chiptune timbre while reducing harsh aliasing.
+    """
+    num_samples = _validate_signal_params(freq_hz, duration_ms, sample_rate)
+    if num_samples == 0:
+        return np.empty(0, dtype=np.float32)
+
+    t = np.arange(num_samples, dtype=np.float64) / sample_rate
+    wave = np.tanh(6.0 * np.sin(2.0 * np.pi * freq_hz * t + phase))
+    return wave.astype(np.float32)
+
+
 def generate_adsr_envelope(
     num_samples: int,
     *,
@@ -137,7 +203,6 @@ def generate_adsr_envelope(
         attack_n = int(attack_n * scale)
         decay_n = int(decay_n * scale)
         release_n = int(release_n * scale)
-        # Distribute any rounding remainder to release (or attack if release is 0).
         remainder = num_samples - (attack_n + decay_n + release_n)
         if remainder > 0:
             if env_cfg.release_ms > 0:
@@ -151,17 +216,14 @@ def generate_adsr_envelope(
 
     segments: list[NDArray[np.float64]] = []
     if attack_n > 0:
-        # Linear ramp from 0.0 up to 1.0.
         segments.append(np.linspace(0.0, 1.0, attack_n, endpoint=False, dtype=np.float64))
     if decay_n > 0:
-        # Transition from 1.0 down to sustain_level.
         segments.append(
             np.linspace(1.0, env_cfg.sustain_level, decay_n, endpoint=False, dtype=np.float64)
         )
     if sustain_n > 0:
         segments.append(np.full(sustain_n, env_cfg.sustain_level, dtype=np.float64))
     if release_n > 0:
-        # Fade smoothly down to exact 0.0 on the final sample to avoid speaker pops.
         start_level = env_cfg.sustain_level if (decay_n > 0 or sustain_n > 0) else 1.0
         segments.append(np.linspace(start_level, 0.0, release_n, endpoint=True, dtype=np.float64))
 
@@ -191,6 +253,61 @@ def soft_limit(samples: Float32Array, *, drive: float = 1.0) -> Float32Array:
     return np.clip(limited, -1.0, 1.0).astype(np.float32)
 
 
+def apply_ambient_reverb(
+    samples: Float32Array,
+    *,
+    amount: float = 0.25,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+) -> Float32Array:
+    """Add a lightweight multi-tap ambient delay tail without external DSP dependencies.
+
+    Args:
+        samples: Mono ``float32`` waveform.
+        amount: Wet reverb level in ``[0.0, 1.0]``. ``0.0`` returns ``samples`` unchanged.
+        sample_rate: Audio sample rate in Hz.
+    """
+    if not (0.0 <= amount <= 1.0):
+        raise ValueError(f"reverb amount must be in [0.0, 1.0], got {amount}")
+    if amount == 0.0 or samples.size == 0:
+        return samples.astype(np.float32, copy=False)
+
+    # Prime-spaced echo taps (ms) give a smooth, non-metallic ambient shimmer.
+    taps = ((29.0, 0.45), (53.0, 0.30), (89.0, 0.18), (137.0, 0.10))
+    max_delay = int(round(sample_rate * (taps[-1][0] / 1000.0)))
+    out = np.zeros(samples.size + max_delay, dtype=np.float64)
+    src = samples.astype(np.float64)
+    out[: samples.size] += src
+
+    for delay_ms, decay in taps:
+        offset = int(round(sample_rate * (delay_ms / 1000.0)))
+        out[offset : offset + samples.size] += src * (decay * amount)
+
+    # Smooth fade-out on the last 4ms of the tail so it ends at exact 0.0.
+    fade_n = min(out.size, max(1, int(round(sample_rate * 0.004))))
+    out[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float64)
+    return soft_limit(out.astype(np.float32))
+
+
+def pan_mono_to_stereo(samples: Float32Array, *, pan: float = 0.0) -> Float32Array:
+    """Convert a 1D mono buffer to a 2D ``(N, 2)`` stereo buffer using equal-power panning.
+
+    ``pan = -1.0`` is hard left, ``0.0`` is center, ``+1.0`` is hard right.
+    """
+    if not (-1.0 <= pan <= 1.0):
+        raise ValueError(f"pan must be in [-1.0, 1.0], got {pan}")
+    if samples.ndim == 2 and samples.shape[1] == 2:
+        return samples.astype(np.float32, copy=False)
+    if samples.size == 0:
+        return np.empty((0, 2), dtype=np.float32)
+
+    theta = (pan + 1.0) * (math.pi / 4.0)
+    left_gain = math.cos(theta)
+    right_gain = math.sin(theta)
+    mono = samples.astype(np.float64, copy=False)
+    stereo = np.column_stack((mono * left_gain, mono * right_gain))
+    return soft_limit(stereo.astype(np.float32))
+
+
 def _generate_waveform(
     freq_hz: float,
     duration_ms: float,
@@ -201,7 +318,11 @@ def _generate_waveform(
         return generate_sine_wave(freq_hz, duration_ms, sample_rate=sample_rate)
     if waveform == "triangle":
         return generate_triangle_wave(freq_hz, duration_ms, sample_rate=sample_rate)
-    raise ValueError(f"Unsupported waveform {waveform!r}. Expected 'sine' or 'triangle'.")
+    if waveform == "square":
+        return generate_square_wave(freq_hz, duration_ms, sample_rate=sample_rate)
+    raise ValueError(
+        f"Unsupported waveform {waveform!r}. Expected 'sine', 'triangle', or 'square'."
+    )
 
 
 def synthesize_tone(
@@ -243,7 +364,6 @@ def synthesize_chord(
 
     num_samples = _validate_signal_params(frequencies_hz[0], duration_ms, sample_rate)
     if num_samples == 0 or gain == 0.0:
-        # Still validate remaining frequencies.
         for freq in frequencies_hz[1:]:
             if freq <= 0:
                 raise ValueError(f"freq_hz must be positive, got {freq}")
@@ -254,11 +374,58 @@ def synthesize_chord(
         voice = _generate_waveform(freq, duration_ms, waveform, sample_rate)
         acc += voice.astype(np.float64)
 
-    # Normalize by voice count to preserve headroom before applying envelope and gain.
     acc /= len(frequencies_hz)
     envelope = generate_adsr_envelope(num_samples, sample_rate=sample_rate, adsr=adsr)
     shaped = acc * envelope.astype(np.float64) * float(gain)
     return soft_limit(shaped.astype(np.float32))
+
+
+@lru_cache(maxsize=256)
+def _synthesize_cached(
+    kind: str,
+    freqs: tuple[float, ...],
+    duration_ms: float,
+    waveform: Waveform,
+    effective_gain: float,
+    sample_rate: int,
+    adsr: ADSR,
+    reverb: float,
+) -> Float32Array:
+    if len(freqs) == 1:
+        mono = synthesize_tone(
+            freqs[0],
+            duration_ms,
+            waveform=waveform,
+            adsr=adsr,
+            gain=effective_gain,
+            sample_rate=sample_rate,
+        )
+    else:
+        mono = synthesize_chord(
+            freqs,
+            duration_ms,
+            waveform=waveform,
+            adsr=adsr,
+            gain=effective_gain,
+            sample_rate=sample_rate,
+        )
+
+    if reverb > 0.0 and effective_gain > 0.0:
+        mono = apply_ambient_reverb(mono, amount=reverb, sample_rate=sample_rate)
+
+    # Mark cached arrays read-only so callers can never mutate shared cache entries.
+    mono.setflags(write=False)
+    return mono
+
+
+def clear_synth_cache() -> None:
+    """Clear the internal LRU synthesis cache."""
+    _synthesize_cached.cache_clear()
+
+
+def synth_cache_info() -> object:
+    """Return ``functools.lru_cache`` hit/miss statistics for waveform synthesis."""
+    return _synthesize_cached.cache_info()
 
 
 def synthesize_event(
@@ -267,32 +434,33 @@ def synthesize_event(
     master_volume: float = 1.0,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
     adsr: ADSR | None = None,
+    scale: ScaleName = "none",
+    reverb: float = 0.0,
 ) -> Float32Array:
     """Synthesize a :class:`~log_sonifier.rules.SoundEvent` into a mono ``float32`` buffer."""
     if master_volume < 0:
         raise ValueError(f"master_volume must be non-negative, got {master_volume}")
+    if not (0.0 <= reverb <= 1.0):
+        raise ValueError(f"reverb must be in [0.0, 1.0], got {reverb}")
 
     envelope_cfg = (
         adsr if adsr is not None else DEFAULT_ENVELOPES.get(event.kind, _FALLBACK_ENVELOPE)
     )
-    effective_gain = event.gain * master_volume
-    freqs = event.frequencies_hz
+    effective_gain = round(event.gain * master_volume, 5)
+    raw_freqs = event.frequencies_hz
+    freqs = (
+        tuple(quantize_frequency(f, scale) for f in raw_freqs)
+        if scale != "none"
+        else raw_freqs
+    )
 
-    if len(freqs) == 1:
-        return synthesize_tone(
-            freqs[0],
-            event.duration_ms,
-            waveform=event.waveform,
-            adsr=envelope_cfg,
-            gain=effective_gain,
-            sample_rate=sample_rate,
-        )
-
-    return synthesize_chord(
+    return _synthesize_cached(
+        event.kind,
         freqs,
-        event.duration_ms,
-        waveform=event.waveform,
-        adsr=envelope_cfg,
-        gain=effective_gain,
-        sample_rate=sample_rate,
+        round(event.duration_ms, 2),
+        event.waveform,
+        effective_gain,
+        sample_rate,
+        envelope_cfg,
+        round(reverb, 3),
     )

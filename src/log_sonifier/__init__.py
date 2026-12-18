@@ -1,33 +1,58 @@
 """log-sonifier: Real-time procedural ambient audio monitor for terminal log streams."""
 
-from log_sonifier.hud import HudSnapshot, LiveHUD, build_status_text
-from log_sonifier.player import AudioMixer, AudioPlayer, write_wav_timeline
+from log_sonifier.hotkeys import HotkeyListener, handle_hotkey
+from log_sonifier.hud import (
+    HudSnapshot,
+    LiveHUD,
+    build_status_text,
+    highlight_line_bytes,
+    render_sparkline,
+)
+from log_sonifier.player import (
+    AudioMixer,
+    AudioPlayer,
+    StreamingWavWriter,
+    list_audio_devices,
+    write_wav_timeline,
+)
 from log_sonifier.rules import (
     PRIORITY_ERROR,
+    PRIORITY_INCIDENT,
     PRIORITY_NORMAL,
+    PRIORITY_SUCCESS,
     PRIORITY_WARN,
+    VALID_PROFILES,
     MetricPitchMapping,
     Rule,
     RuleMatcher,
     SoundEvent,
     default_metric_mapping,
     default_rules,
+    discover_config_path,
     load_rules_from_toml,
+    service_to_pan,
 )
 from log_sonifier.synth import (
     ADSR,
     DEFAULT_SAMPLE_RATE,
+    VALID_SCALES,
+    apply_ambient_reverb,
+    clear_synth_cache,
     generate_adsr_envelope,
     generate_sine_wave,
+    generate_square_wave,
     generate_triangle_wave,
+    pan_mono_to_stereo,
+    quantize_frequency,
     soft_limit,
+    synth_cache_info,
     synthesize_chord,
     synthesize_event,
     synthesize_tone,
 )
 from log_sonifier.throttle import EventThrottler, ThrottleStats
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "ADSR",
@@ -35,25 +60,43 @@ __all__ = [
     "AudioPlayer",
     "DEFAULT_SAMPLE_RATE",
     "EventThrottler",
+    "HotkeyListener",
     "HudSnapshot",
     "LiveHUD",
     "MetricPitchMapping",
     "PRIORITY_ERROR",
+    "PRIORITY_INCIDENT",
     "PRIORITY_NORMAL",
+    "PRIORITY_SUCCESS",
     "PRIORITY_WARN",
     "Rule",
     "RuleMatcher",
     "SoundEvent",
+    "StreamingWavWriter",
     "ThrottleStats",
+    "VALID_PROFILES",
+    "VALID_SCALES",
     "__version__",
+    "apply_ambient_reverb",
     "build_status_text",
+    "clear_synth_cache",
     "default_metric_mapping",
     "default_rules",
+    "discover_config_path",
     "generate_adsr_envelope",
     "generate_sine_wave",
+    "generate_square_wave",
     "generate_triangle_wave",
+    "handle_hotkey",
+    "highlight_line_bytes",
+    "list_audio_devices",
     "load_rules_from_toml",
+    "pan_mono_to_stereo",
+    "quantize_frequency",
+    "render_sparkline",
+    "service_to_pan",
     "soft_limit",
+    "synth_cache_info",
     "synthesize_chord",
     "synthesize_event",
     "synthesize_tone",

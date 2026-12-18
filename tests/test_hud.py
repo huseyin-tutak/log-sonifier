@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import io
 
-from log_sonifier.hud import HudSnapshot, LiveHUD, build_status_text
+from log_sonifier.hud import (
+    HudSnapshot,
+    LiveHUD,
+    build_status_text,
+    highlight_line_bytes,
+    render_sparkline,
+)
 from log_sonifier.throttle import ThrottleStats
 
 
@@ -114,3 +120,31 @@ class TestHud:
         assert hud._visible is True
         hud.stop()
         assert hud._visible is False
+
+    def test_sparkline_and_muted_hud_and_highlight(self) -> None:
+        spark = render_sparkline([0, 2, 5, 10, 3])
+        assert len(spark) == 5
+        assert spark[0] == "▁"
+        assert spark[3] == "█"
+
+        snap = HudSnapshot(
+            lines_read=20,
+            events_per_min=120.0,
+            error_rate_pct=10.0,
+            stats=ThrottleStats(error_seen=2),
+            played_events=10,
+            audio_mode="LIVE",
+            profile="pentatonic",
+            history=(0, 3, 9, 4),
+            muted=True,
+            volume=0.8,
+        )
+        plain = build_status_text(snap).plain
+        assert "[pentatonic|MUTED]" in plain
+        assert "vol:0.8" in plain
+        assert "█" in plain
+
+        colored = highlight_line_bytes(b"ERROR failed\r\n", "error")
+        assert colored.startswith(b"\x1b[31m")
+        assert colored.endswith(b"\x1b[0m\r\n")
+        assert highlight_line_bytes(b"INFO ok\n", "normal") == b"INFO ok\n"
